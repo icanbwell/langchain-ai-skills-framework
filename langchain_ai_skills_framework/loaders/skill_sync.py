@@ -260,9 +260,13 @@ class SkillSync:
                     skill_name,
                 )
                 return
-            await store.set_skill_tree_sha(
+            stamped = await store.set_skill_tree_sha(
                 author=SYSTEM_USER_ID, plugin_name=plugin_name, skill_name=skill_name, tree_sha=tree_sha, digest=digest
             )
+            if not stamped:
+                logger.info(
+                    "SkillSync: skill '%s' changed before its tree SHA was recorded; leaving it unset.", skill_name
+                )
         except Exception:
             logger.warning("SkillSync: could not record the tree SHA of skill '%s'.", skill_name, exc_info=True)
 

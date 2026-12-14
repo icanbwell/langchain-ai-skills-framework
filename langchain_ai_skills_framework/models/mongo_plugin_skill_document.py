@@ -95,7 +95,8 @@ class MongoPluginSkillDocument(BaseModel):
     tree_sha: str | None = Field(
         default=None,
         description="Git tree SHA of the skill's whole directory at the marketplace revision it was synced from; "
-        "None when unknown (not synced from GitHub, unverified, or stored before this field existed)",
+        "None when unknown (not synced from GitHub, unverified, or stored before this field existed). Written by SkillSync "
+        "and cleared by a SKILL.md write through this version; not updated by resource or script writes",
     )
     is_dynamic: bool = Field(
         default=False,

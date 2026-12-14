@@ -579,7 +579,9 @@ class MongoPluginSkillLoader:
             "date_modified": now,
             "digest": digest,
             "size": size,
-            # Always written: any content write replaces the stamp, so a stale tree SHA can never outlive its content.
+            # Always written, so a SKILL.md write through this version never keeps a stamp from older content.
+            # Resource and script writes (other collections) and writers still on an older library version do not
+            # touch it; SkillSync rewrites it on every sync, which is what keeps system documents current.
             "tree_sha": tree_sha,
             "is_dynamic": is_dynamic,
             "metadata": self._extract_metadata(content=content),

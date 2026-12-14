@@ -580,6 +580,7 @@ class MarketplaceDirectoryLoader(SnapshotCacheMixin, SkillLoaderProtocol):
             len(all_mcp_servers),
             len(plugin_entries),
         )
+        self._log_tree_sha_coverage(revision=revision, summaries=ordered)
         return snapshot
 
     async def _write_plugins_to_collection(
@@ -667,6 +668,21 @@ class MarketplaceDirectoryLoader(SnapshotCacheMixin, SkillLoaderProtocol):
                 "Marketplace: could not resolve repository revision; tree SHAs will be unknown", exc_info=True
             )
             return None
+
+    def _log_tree_sha_coverage(self, *, revision: RepositoryRevision | None, summaries: Sequence[SkillSummary]) -> None:
+        """One line per snapshot build saying how many skills got a tree SHA, so a silent loss is visible.
+
+        Per-skill reasons are at DEBUG in ``RepositoryRevision.verified_tree_sha``. Nothing here names skill text.
+        """
+        if self._repository_revision_source is None or not self._marketplace_uri.startswith("github://"):
+            return
+        stamped = sum(1 for summary in summaries if summary.tree_sha is not None)
+        logger.info(
+            "Marketplace: tree SHA known for %d of %d skills (revision %s)",
+            stamped,
+            len(summaries),
+            revision.commit_sha if revision is not None else "unresolved",
+        )
 
     def _verified_tree_sha(
         self,

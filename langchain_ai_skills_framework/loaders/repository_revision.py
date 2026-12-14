@@ -94,7 +94,7 @@ class RepositoryRevisionSource(Protocol):
 def git_blob_sha(*, content: bytes) -> str:
     """Return the git blob SHA-1 of ``content`` (what ``git hash-object`` prints)."""
     header = b"blob %d\0" % len(content)
-    return hashlib.sha1(header + content, usedforsecurity=False).hexdigest()  # noqa: S324 - git object id, not security
+    return hashlib.sha1(header + content, usedforsecurity=False).hexdigest()
 
 
 def _local_blob_shas(*, root: Path) -> dict[str, str]:

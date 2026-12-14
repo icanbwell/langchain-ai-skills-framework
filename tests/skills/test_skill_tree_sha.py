@@ -42,8 +42,8 @@ _GIT_ENV = {
 
 
 def _git(repo: Path, *args: str, env: dict[str, str] | None = None) -> str:
-    result = subprocess.run(  # noqa: S603 - fixed git argv in a temp repo
-        ["git", *args],  # noqa: S607
+    result = subprocess.run(
+        ["git", *args],
         cwd=repo,
         env={**os.environ, **_GIT_ENV, **(env or {})},
         check=True,
@@ -107,7 +107,7 @@ def _download(repo: Path, dest: Path, rev: str = "HEAD") -> Path:
         target = dest / path
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(
-            subprocess.run(["git", "cat-file", "blob", sha], cwd=repo, check=True, capture_output=True).stdout  # noqa: S603,S607
+            subprocess.run(["git", "cat-file", "blob", sha], cwd=repo, check=True, capture_output=True).stdout
         )
     return dest
 
@@ -228,7 +228,7 @@ def _source(handler: Callable[[httpx.Request], httpx.Response], sleeps: list[flo
 
 
 def _fetch(source: GithubRepositoryRevisionSource) -> RepositoryRevision | None:
-    return source.fetch(owner="o", repository="r", ref="release/x", token="secret-token")  # noqa: S106
+    return source.fetch(owner="o", repository="r", ref="release/x", token="secret-token")
 
 
 class TestGithubRepositoryRevisionSource:
@@ -488,7 +488,7 @@ class TestSkillSyncCarriesTreeSha:
     async def test_writer_store_gets_the_tree_sha_in_the_same_write(self, tree_sha: str | None) -> None:
         store = _WriterStore()
 
-        result = await SkillSync(shared_loader=self._shared(_summary("alpha", tree_sha)), user_store=store).sync()  # type: ignore[arg-type]
+        result = await SkillSync(shared_loader=self._shared(_summary("alpha", tree_sha)), user_store=store).sync()
 
         assert store.writes == [("alpha", "# Content", tree_sha)]
         assert store.plain_saves == 0

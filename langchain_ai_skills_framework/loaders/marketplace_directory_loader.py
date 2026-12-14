@@ -662,7 +662,7 @@ class MarketplaceDirectoryLoader(SnapshotCacheMixin, SkillLoaderProtocol):
                 ref=location.branch,
                 token=self._github_token(),
             )
-        except Exception:  # noqa: BLE001 - tree SHAs are optional; no failure here may fail the snapshot
+        except Exception:
             logger.warning(
                 "Marketplace: could not resolve repository revision; tree SHAs will be unknown", exc_info=True
             )
@@ -684,7 +684,7 @@ class MarketplaceDirectoryLoader(SnapshotCacheMixin, SkillLoaderProtocol):
             source_prefix = GithubDirectoryDownloader.parse_github_uri(self._marketplace_uri).path.strip("/")
             repo_directory = f"{source_prefix}/{relative}" if source_prefix else relative
             return revision.verified_tree_sha(repo_directory=repo_directory, local_directory=skill_dir)
-        except Exception:  # noqa: BLE001 - tree SHAs are optional; no failure here may fail the snapshot
+        except Exception:
             logger.warning("Marketplace: could not verify tree SHA for a skill; it will be unknown", exc_info=True)
             return None
 

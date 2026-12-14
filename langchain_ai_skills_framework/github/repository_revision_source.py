@@ -34,7 +34,7 @@ class GithubRepositoryRevisionSource:
         backoff_base_seconds: float = 1.0,
         transport: httpx.BaseTransport | None = None,
         sleep: Callable[[float], None] = time.sleep,
-        jitter: Callable[[float, float], float] = random.SystemRandom().uniform,
+        jitter: Callable[[float, float], float] | None = None,
     ) -> None:
         if max_attempts < 1:
             raise ValueError("max_attempts must be at least 1")
@@ -43,7 +43,8 @@ class GithubRepositoryRevisionSource:
         self._backoff_base = backoff_base_seconds
         self._transport = transport
         self._sleep = sleep
-        self._jitter = jitter
+        # Resolved here, not in the signature, so the default is not evaluated at import time (ruff B008).
+        self._jitter = jitter if jitter is not None else random.SystemRandom().uniform
 
     def fetch(
         self,

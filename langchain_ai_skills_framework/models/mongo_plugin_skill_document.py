@@ -92,6 +92,11 @@ class MongoPluginSkillDocument(BaseModel):
     )
     digest: str | None = Field(default=None, description="sha256:<hex> digest of `content`, computed at write time")
     size: int | None = Field(default=None, description="Byte size of `content` (UTF-8 encoded), computed at write time")
+    tree_sha: str | None = Field(
+        default=None,
+        description="Git tree SHA of the skill's whole directory at the marketplace revision it was synced from; "
+        "None when unknown (not synced from GitHub, unverified, or stored before this field existed)",
+    )
     is_dynamic: bool = Field(
         default=False,
         description="When True, this skill opts out of manifest computation (SEP-2640 dynamic-content escape hatch)",

@@ -61,6 +61,14 @@ class SkillSummary:
     mapping, or the summary was built without the content (``MongoPluginSkillLoader.list_all_summaries_page`` reads
     no content, and marketplace directory skills do not populate it). Read it from ``SkillSnapshot`` /
     ``get_skill_details`` summaries."""
+    tree_sha: str | None = None
+    """Git tree SHA (40 hex characters) of this skill's whole directory, the value
+    ``git rev-parse <commit>:plugins/<plugin>/skills/<skill>`` prints. It covers every file under the directory
+    (SKILL.md, ``references/``, ``scripts/``) including file modes, so it changes when any of them changes, unlike
+    ``digest`` (SKILL.md only). It identifies content only: it says nothing about which commit or branch it came from,
+    and two skills with identical directory content share a value. ``None`` means unknown: the skill did not come
+    from a GitHub marketplace, the value could not be computed or verified, or the document was stored before this
+    field existed. ``None`` never means the skill is unversioned."""
 
 
 @dataclass(frozen=True, slots=True)

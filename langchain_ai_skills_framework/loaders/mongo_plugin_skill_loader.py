@@ -542,7 +542,6 @@ class MongoPluginSkillLoader:
         path: str | None = None,
         state: str | None = None,
         is_dynamic: bool = False,
-        tree_sha: str | None = None,
     ) -> MongoPluginSkillDocument:
         self._validate_author(author)
         normalized_name = self._normalize(skill_name)
@@ -579,10 +578,10 @@ class MongoPluginSkillLoader:
             "date_modified": now,
             "digest": digest,
             "size": size,
-            # Always written, so a SKILL.md write through this version never keeps a stamp from older content.
-            # Resource and script writes (other collections) and writers still on an older library version do not
-            # touch it; SkillSync rewrites it on every sync, which is what keeps system documents current.
-            "tree_sha": tree_sha,
+            # A SKILL.md write always clears the stamp; ``set_skill_tree_sha`` writes it again once the whole skill
+            # directory has been synced.
+            "tree_sha": None,
+            "tree_sha_digest": None,
             "is_dynamic": is_dynamic,
             "metadata": self._extract_metadata(content=content),
         }
@@ -613,25 +612,37 @@ class MongoPluginSkillLoader:
         return MongoPluginSkillDocument.from_mongo_dict(raw)
 
     @_repairs_first
-    async def save_skill_with_tree_sha(
-        self,
-        *,
-        author: str,
-        plugin_name: str,
-        skill_name: str,
-        content: str,
-        tree_sha: str | None,
-        modified_by: str = "",
-        folder: str | None = None,
-    ) -> MongoPluginSkillDocument:
-        return await self.save_skill(
-            author=author,
-            plugin_name=plugin_name,
-            skill_name=skill_name,
-            content=content,
-            modified_by=modified_by,
-            folder=folder,
-            tree_sha=tree_sha,
+    async def set_skill_tree_sha(self, *, author: str, plugin_name: str, skill_name: str, tree_sha: str) -> bool:
+        """Record ``tree_sha`` for the stored SKILL.md; ``False`` if the skill is missing or SKILL.md changed meanwhile."""
+        self._validate_author(author)
+        normalized_name = self._normalize(skill_name)
+        identity: dict[str, object] = {"author": author, "plugin_name": plugin_name, "skill_name": normalized_name}
+        existing = await self._skills_collection.find_one(self._version_filter(identity), {"digest": 1})
+        digest = existing.get("digest") if existing else None
+        if not isinstance(digest, str):
+            return False
+        # Compare-and-set on the digest: a SKILL.md write that lands between the read and this update is not stamped.
+        result = await self._skills_collection.update_one(
+            self._version_filter({**identity, "digest": digest}),
+            {"$set": {"tree_sha": tree_sha, "tree_sha_digest": digest}},
+        )
+        return result.matched_count > 0
+
+    async def _clear_tree_sha(self, *, author: str, plugin_name: str, normalized_skill: str) -> None:
+        """Drop the stamp before a resource or script write changes the skill directory it described.
+
+        Runs before the write so a failure in between leaves the stamp cleared (unknown), never stale.
+        """
+        await self._skills_collection.update_one(
+            self._version_filter(
+                {
+                    "author": author,
+                    "plugin_name": plugin_name,
+                    "skill_name": normalized_skill,
+                    "tree_sha": {"$ne": None},
+                }
+            ),
+            {"$set": {"tree_sha": None, "tree_sha_digest": None}},
         )
 
     @_repairs_first
@@ -723,6 +734,7 @@ class MongoPluginSkillLoader:
         self._validate_not_empty(plugin_name, "plugin_name")
         self._validate_not_empty(resource_name.strip(), "resource_name")
 
+        await self._clear_tree_sha(author=author, plugin_name=plugin_name, normalized_skill=normalized_skill)
         path = path.strip() if isinstance(path, str) and path.strip() else ""
         if not path:
             folder = await self._ensure_skill_folder(
@@ -782,6 +794,7 @@ class MongoPluginSkillLoader:
         """Delete one resource. ``modified_by`` is ignored by design (see :meth:`delete_skill`)."""
         self._validate_author(author)
         normalized_skill = self._normalize(skill_name)
+        await self._clear_tree_sha(author=author, plugin_name=plugin_name, normalized_skill=normalized_skill)
         result = await self._resources_collection.delete_one(
             self._version_filter(
                 {
@@ -897,6 +910,7 @@ class MongoPluginSkillLoader:
         self._validate_not_empty(plugin_name, "plugin_name")
         self._validate_not_empty(script_name.strip(), "script_name")
 
+        await self._clear_tree_sha(author=author, plugin_name=plugin_name, normalized_skill=normalized_skill)
         path = path.strip() if isinstance(path, str) and path.strip() else ""
         if not path:
             folder = await self._ensure_skill_folder(
@@ -991,6 +1005,7 @@ class MongoPluginSkillLoader:
         """Delete one script. ``modified_by`` is ignored by design (see :meth:`delete_skill`)."""
         self._validate_author(author)
         normalized_skill = self._normalize(skill_name)
+        await self._clear_tree_sha(author=author, plugin_name=plugin_name, normalized_skill=normalized_skill)
         filter_ = self._version_filter(
             {
                 "author": author,
@@ -1338,7 +1353,7 @@ class MongoPluginSkillLoader:
             required_external_servers=doc.required_external_servers,
             manifest=None,
             digest=doc.digest,
-            tree_sha=doc.tree_sha,
+            tree_sha=doc.current_tree_sha,
         )
 
     @_repairs_first
@@ -1381,7 +1396,7 @@ class MongoPluginSkillLoader:
             required_external_servers=doc.required_external_servers,
             manifest=manifest,
             digest=doc.digest,
-            tree_sha=doc.tree_sha,
+            tree_sha=doc.current_tree_sha,
             frontmatter=self._summary_frontmatter(content=doc.content),
         )
         return SkillDetails(
@@ -1490,7 +1505,7 @@ class MongoPluginSkillLoader:
                 required_external_servers=doc.required_external_servers,
                 manifest=manifest,
                 digest=doc.digest,
-                tree_sha=doc.tree_sha,
+                tree_sha=doc.current_tree_sha,
                 frontmatter=self._summary_frontmatter(content=doc.content),
             )
             detail = SkillDetails(

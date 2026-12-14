@@ -20,7 +20,9 @@ from langchain_ai_skills_framework.loaders.repository_revision import Repository
 
 logger = logging.getLogger(__name__)
 
-_API_BASE = "https://api.github.com"
+_DEFAULT_API_BASE = "https://api.github.com"
+_API_VERSION = "2022-11-28"
+_CONNECT_TIMEOUT_SECONDS = 10.0
 _RETRYABLE_STATUS_CODES = frozenset({429, 500, 502, 503, 504})
 _COMMIT_SHA_PATTERN = re.compile(r"[0-9a-f]{40}")
 
@@ -30,15 +32,21 @@ class GithubRepositoryRevisionSource:
 
     Worst case is bounded by ``total_timeout_seconds`` across both calls and every retry, because the lookup runs
     synchronously while a snapshot is built. ``timeout_seconds`` caps each single request within that budget.
+
+    This is a separate GitHub access path from ``GithubDirectoryDownloader`` (fsspec) on purpose: fsspec returns file
+    contents, not git object ids, and cannot read the recursive tree this adapter needs. The retry policy also
+    differs: this one honours ``Retry-After`` and is bounded by an overall deadline, because a failed lookup only
+    costs the tree SHAs (they become unknown), never the snapshot.
     """
 
     def __init__(
         self,
         *,
-        timeout_seconds: float = 30.0,
-        total_timeout_seconds: float = 60.0,
+        timeout_seconds: float = 15.0,
+        total_timeout_seconds: float = 20.0,
         max_attempts: int = 3,
         backoff_base_seconds: float = 1.0,
+        api_base: str = _DEFAULT_API_BASE,
         transport: httpx.BaseTransport | None = None,
         sleep: Callable[[float], None] = time.sleep,
         jitter: Callable[[float, float], float] | None = None,
@@ -50,6 +58,7 @@ class GithubRepositoryRevisionSource:
         self._total_timeout_seconds = total_timeout_seconds
         self._max_attempts = max_attempts
         self._backoff_base = backoff_base_seconds
+        self._api_base = api_base.rstrip("/")
         self._transport = transport
         self._sleep = sleep
         # Resolved here, not in the signature, so the default is not evaluated at import time (ruff B008).
@@ -64,9 +73,19 @@ class GithubRepositoryRevisionSource:
         ref: str | None,
         token: str | None,
     ) -> RepositoryRevision | None:
+        """Read the commit ``ref`` points at (``None`` means the default branch) and its recursive git tree.
+
+        Returns ``None`` (tree SHAs unknown) on any failure, including a truncated tree; nothing is raised for a
+        problem with GitHub or its response.
+        """
         repo_label = f"{owner}/{repository}"
-        base = f"{_API_BASE}/repos/{quote(owner, safe='')}/{quote(repository, safe='')}"
-        headers = {"X-GitHub-Api-Version": "2022-11-28"}
+        resolved_ref = ref or "HEAD"
+        if any(segment in {".", ".."} for segment in resolved_ref.split("/")):
+            # Dot segments would address a different endpoint under the same token.
+            logger.warning("Ref for %s has a dot segment; tree SHAs will be unknown", repo_label)
+            return None
+        base = f"{self._api_base}/repos/{quote(owner, safe='')}/{quote(repository, safe='')}"
+        headers = {"X-GitHub-Api-Version": _API_VERSION}
         if token:
             headers["Authorization"] = f"Bearer {token}"
         deadline = self._monotonic() + self._total_timeout_seconds
@@ -74,7 +93,7 @@ class GithubRepositoryRevisionSource:
             with httpx.Client(transport=self._transport, headers=headers) as client:
                 commit_response = self._get(
                     client=client,
-                    url=f"{base}/commits/{quote(ref or 'HEAD', safe='/')}",
+                    url=f"{base}/commits/{quote(resolved_ref, safe='/')}",
                     accept="application/vnd.github.sha",
                     repo_label=repo_label,
                     deadline=deadline,
@@ -97,8 +116,11 @@ class GithubRepositoryRevisionSource:
                 if tree_response is None:
                     return None
                 payload = tree_response.json()
-        except (httpx.HTTPError, ValueError):
-            logger.warning("Could not read git tree for %s: request or response was invalid", repo_label)
+        except (httpx.HTTPError, ValueError) as exc:
+            # Only the exception class is logged: the message can carry the URL or response text.
+            logger.warning(
+                "Could not read git tree for %s: request or response was invalid (%s)", repo_label, type(exc).__name__
+            )
             return None
 
         entries = payload.get("tree") if isinstance(payload, dict) else None
@@ -141,7 +163,7 @@ class GithubRepositoryRevisionSource:
                 response = client.get(
                     url,
                     headers={"Accept": accept},
-                    timeout=httpx.Timeout(request_timeout, connect=min(10.0, request_timeout)),
+                    timeout=httpx.Timeout(request_timeout, connect=min(_CONNECT_TIMEOUT_SECONDS, request_timeout)),
                 )
             except httpx.TransportError as exc:
                 failure = type(exc).__name__
@@ -170,7 +192,8 @@ class GithubRepositoryRevisionSource:
             )
             if delay >= deadline - self._monotonic():
                 logger.warning(
-                    "GitHub lookup for %s (%s): waiting %.0fs before retrying would exceed the time budget; tree SHAs will be unknown",
+                    "GitHub lookup for %s (%s): waiting %.0fs before retrying would exceed the time budget; "
+                    "tree SHAs will be unknown",
                     repo_label,
                     failure,
                     delay,

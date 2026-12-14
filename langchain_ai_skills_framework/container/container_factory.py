@@ -88,6 +88,7 @@ def _resolve_repository_revision_source(*, c: IContainer) -> RepositoryRevisionS
     try:
         return c.resolve(RepositoryRevisionSource)
     except ContainerError:
+        logger.info("No RepositoryRevisionSource registered; using the GitHub REST adapter for skill tree SHAs")
         return GithubRepositoryRevisionSource()
 
 

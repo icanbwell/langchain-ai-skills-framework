@@ -6,13 +6,16 @@ Skills are synthetic.
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import os
 import shutil
 import subprocess
+import threading
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock
 
@@ -32,6 +35,7 @@ from langchain_ai_skills_framework.environment.environment_variables import (
     LangchainAISkillsFrameworkEnvironmentVariables,
 )
 from langchain_ai_skills_framework.github.repository_revision_source import GithubRepositoryRevisionSource
+from langchain_ai_skills_framework.github.token_provider import StaticTokenProvider
 from langchain_ai_skills_framework.loaders.github_directory_downloader import GithubDirectoryDownloader
 from langchain_ai_skills_framework.loaders.marketplace_directory_loader import MarketplaceDirectoryLoader
 from langchain_ai_skills_framework.loaders.mongo_plugin_skill_loader import MongoPluginSkillLoader
@@ -39,7 +43,6 @@ from langchain_ai_skills_framework.loaders.plugin_skill_store import PluginSkill
 from langchain_ai_skills_framework.loaders.repository_revision import (
     RepositoryRevision,
     RepositoryRevisionSource,
-    git_blob_sha,
     git_blob_sha_of_file,
 )
 from langchain_ai_skills_framework.loaders.skill_sync import SYSTEM_USER_ID, SkillSync
@@ -58,6 +61,11 @@ _GIT_ENV = {
     "GIT_CONFIG_GLOBAL": os.devnull,
     "GIT_CONFIG_SYSTEM": os.devnull,
 }
+
+
+def git_blob_sha(*, content: bytes) -> str:
+    """Git blob SHA-1 of ``content`` (what ``git hash-object`` prints); independent of the production hasher."""
+    return hashlib.sha1(b"blob %d\0" % len(content) + content, usedforsecurity=False).hexdigest()
 
 
 def _git(repo: Path, *args: str, env: dict[str, str] | None = None) -> str:
@@ -451,6 +459,45 @@ class TestGithubRepositoryRevisionSource:
 
         assert seen == ["/repos/o/r/commits/HEAD"]
 
+    @pytest.mark.parametrize("ref", ["../x", "a/../b", "."])
+    def test_ref_with_a_dot_segment_is_rejected_without_a_request(self, ref: str) -> None:
+        seen: list[str] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            seen.append(request.url.path)
+            return httpx.Response(200, text="f" * 40)
+
+        revision = _source(handler, []).fetch(owner="o", repository="r", ref=ref, token="synthetic-token")
+
+        assert revision is None
+        assert seen == []
+
+    def test_api_base_can_point_at_another_github_host(self) -> None:
+        seen: list[str] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            seen.append(str(request.url))
+            return httpx.Response(404)
+
+        source = GithubRepositoryRevisionSource(
+            api_base="https://ghe.example/api/v3/", transport=httpx.MockTransport(handler)
+        )
+        source.fetch(owner="o", repository="r", ref="main", token=None)
+
+        assert seen == ["https://ghe.example/api/v3/repos/o/r/commits/main"]
+
+    def test_unreadable_tree_body_logs_the_exception_class_and_never_the_body(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        handler = _serve(httpx.Response(200, text="f" * 40), httpx.Response(200, text="not json, secret-looking text"))
+
+        with caplog.at_level(logging.WARNING):
+            revision = _fetch(_source(handler, []))
+
+        assert revision is None
+        assert "JSONDecodeError" in caplog.text
+        assert "secret-looking" not in caplog.text
+
     def test_no_authorization_header_without_a_token(self) -> None:
         headers: list[httpx.Headers] = []
 
@@ -557,10 +604,14 @@ class _FakeSource:
     error: Exception | None = None
     calls: int = 0
     last_ref: str | None = None
+    last_token: str | None = None
+    fetched: threading.Event = field(default_factory=threading.Event)
 
     def fetch(self, *, owner: str, repository: str, ref: str | None, token: str | None) -> RepositoryRevision | None:
         self.calls += 1
         self.last_ref = ref
+        self.last_token = token
+        self.fetched.set()
         if self.error is not None:
             raise self.error
         return self.revision
@@ -579,12 +630,15 @@ def _loader(
     *,
     uri: str = "github://o/r?ref=main",
     snapshot_cache_store: BaseStore | None = None,
+    token_provider: StaticTokenProvider | None = None,
+    downloader: MagicMock | None = None,
 ) -> MarketplaceDirectoryLoader:
     return MarketplaceDirectoryLoader(
         environment_variables=FakeEnvVars(plugins_marketplace=uri),
-        github_directory_downloader=_downloader(cache_dir),
+        github_directory_downloader=downloader or _downloader(cache_dir),
         repository_revision_source=source,
         snapshot_cache_store=snapshot_cache_store,
+        token_provider=token_provider,
     )
 
 
@@ -602,6 +656,35 @@ class TestMarketplaceLoaderStamping:
         assert source.last_ref == "main"
         assert summaries["alpha"].digest is None
         assert summaries["alpha"].manifest is None
+
+    def test_token_from_the_provider_reaches_the_lookup_and_the_download(self, repo: Path, tmp_path: Path) -> None:
+        cache = _download(repo, tmp_path / "dl")
+        source = _FakeSource(revision=_revision(repo))
+        downloader = _downloader(cache)
+
+        _loader(
+            cache, source, token_provider=StaticTokenProvider(token="synthetic-token"), downloader=downloader
+        ).list_skill_summaries(allowed_skills=set())
+
+        assert source.last_token == "synthetic-token"
+        assert downloader.download.call_args.kwargs["github_token"] == "synthetic-token"
+
+    def test_lookup_runs_beside_the_download_not_after_it(self, repo: Path, tmp_path: Path) -> None:
+        cache = _download(repo, tmp_path / "dl")
+        source = _FakeSource(revision=_revision(repo))
+        downloader = _downloader(cache)
+        overlapped: list[bool] = []
+
+        def download(**_: object) -> Path:
+            # Returns True only if the lookup ran while this download was still in progress.
+            overlapped.append(source.fetched.wait(timeout=5))
+            return cache
+
+        downloader.download.side_effect = download
+
+        _loader(cache, source, downloader=downloader).list_skill_summaries(allowed_skills=set())
+
+        assert overlapped == [True]
 
     @pytest.mark.parametrize(
         "source",
@@ -742,66 +825,117 @@ class _PlainStore:
     """In-memory store without the optional tree-SHA write. Implements only what SkillSync calls."""
 
     def __init__(self) -> None:
-        self.plain_saves: list[str] = []
+        self.events: list[str] = []
 
     async def save_skill(self, *, skill_name: str, **_: object) -> Any:
-        self.plain_saves.append(skill_name)
+        self.events.append(f"save_skill:{skill_name}")
         return _stored()
 
     async def set_skill_state(self, **_: object) -> Any:
+        self.events.append("set_skill_state")
         return _stored()
 
     async def save_plugin(self, **_: object) -> None:
         return None
 
+    async def save_resource(self, *, resource_name: str, **_: object) -> Any:
+        self.events.append(f"save_resource:{resource_name}")
+
+    async def save_script(self, *, script_name: str, **_: object) -> Any:
+        self.events.append(f"save_script:{script_name}")
+
 
 class _WriterStore(_PlainStore):
-    """The same store, with the optional tree-SHA write. Records what it was asked to write."""
+    """The same store, with the optional tree-SHA write and the name listings SkillSync checks before stamping."""
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        *,
+        extra_resources: tuple[str, ...] = (),
+        failing_resource: str | None = None,
+        list_fails: bool = False,
+    ) -> None:
         super().__init__()
-        self.writes: list[tuple[str, str, str | None]] = []
+        self.stamps: list[tuple[str, str]] = []
+        self._resources: set[str] = set(extra_resources)
+        self._scripts: set[str] = set()
+        self._failing_resource = failing_resource
+        self._list_fails = list_fails
 
-    async def save_skill_with_tree_sha(
-        self, *, skill_name: str, content: str, tree_sha: str | None, **_: object
-    ) -> Any:
-        self.writes.append((skill_name, content, tree_sha))
-        return _stored(tree_sha)
+    async def save_resource(self, *, resource_name: str, **kwargs: object) -> Any:
+        if resource_name == self._failing_resource:
+            raise RuntimeError("write failed")
+        await super().save_resource(resource_name=resource_name, **kwargs)
+        self._resources.add(resource_name)
+
+    async def save_script(self, *, script_name: str, **kwargs: object) -> Any:
+        await super().save_script(script_name=script_name, **kwargs)
+        self._scripts.add(script_name)
+
+    async def list_resource_names(self, **_: object) -> list[str]:
+        if self._list_fails:
+            raise RuntimeError("list failed")
+        return sorted(self._resources)
+
+    async def list_script_names(self, **_: object) -> list[str]:
+        return sorted(self._scripts)
+
+    async def set_skill_tree_sha(self, *, skill_name: str, tree_sha: str, **_: object) -> bool:
+        self.events.append("set_skill_tree_sha")
+        self.stamps.append((skill_name, tree_sha))
+        return True
 
 
 class TestSkillSyncCarriesTreeSha:
     @staticmethod
-    def _shared(summary: SkillSummary) -> MagicMock:
+    def _shared(summary: SkillSummary, *, resources: tuple[str, ...] = ()) -> MagicMock:
         shared = MagicMock()
         shared.list_skill_summaries.return_value = [summary]
         shared.get_skill_details.return_value = SkillDetails(
             summary=summary, content="# Content", source_path=summary.source_path
         )
-        shared.list_skill_resource_names.return_value = []
+        shared.list_skill_resource_names.return_value = list(resources)
+        shared.read_skill_resource.return_value = "resource text"
         shared.list_skill_script_names.return_value = []
         shared.list_plugin_definitions = AsyncMock(return_value=[])
         return shared
 
-    @pytest.mark.parametrize("tree_sha", ["e" * 40, None], ids=["known", "unknown-clears-stale-value"])
-    async def test_writer_store_gets_the_tree_sha_in_the_same_write(self, tree_sha: str | None) -> None:
+    @staticmethod
+    async def _sync(store: _PlainStore, shared: MagicMock) -> Any:
+        return await SkillSync(shared_loader=shared, user_store=cast(PluginSkillStore, store)).sync()
+
+    async def test_stamp_is_written_after_the_skill_and_every_resource(self) -> None:
         store = _WriterStore()
 
-        result = await SkillSync(
-            shared_loader=self._shared(_summary("alpha", tree_sha)), user_store=cast(PluginSkillStore, store)
-        ).sync()
+        result = await self._sync(store, self._shared(_summary("alpha", "e" * 40), resources=("r1.md", "r2.md")))
 
-        assert store.writes == [("alpha", "# Content", tree_sha)]
-        assert store.plain_saves == []
+        assert store.stamps == [("alpha", "e" * 40)]
+        assert store.events[-1] == "set_skill_tree_sha"
+        assert store.events.index("save_skill:alpha") < store.events.index("save_resource:r2.md")
         assert result.errors == 0
 
-    async def test_store_without_the_optional_capability_uses_plain_save(self) -> None:
+    @pytest.mark.parametrize(
+        ("store", "tree_sha"),
+        [
+            pytest.param(_WriterStore(), None, id="tree-sha-unknown"),
+            pytest.param(_WriterStore(failing_resource="r1.md"), "e" * 40, id="a-resource-failed-to-sync"),
+            pytest.param(_WriterStore(extra_resources=("gone.md",)), "e" * 40, id="file-deleted-upstream-still-stored"),
+            pytest.param(_WriterStore(list_fails=True), "e" * 40, id="stored-names-unreadable"),
+        ],
+    )
+    async def test_no_stamp_unless_stored_copy_matches_the_marketplace(
+        self, store: _WriterStore, tree_sha: str | None
+    ) -> None:
+        await self._sync(store, self._shared(_summary("alpha", tree_sha), resources=("r1.md",)))
+
+        assert store.stamps == []
+
+    async def test_store_without_the_optional_capability_still_syncs(self) -> None:
         store = _PlainStore()
 
-        result = await SkillSync(
-            shared_loader=self._shared(_summary("alpha", "e" * 40)), user_store=cast(PluginSkillStore, store)
-        ).sync()
+        result = await self._sync(store, self._shared(_summary("alpha", "e" * 40)))
 
-        assert store.plain_saves == ["alpha"]
+        assert store.events == ["save_skill:alpha", "set_skill_state"]
         assert result.skills_added == 1
         assert result.errors == 0
 
@@ -818,38 +952,136 @@ def _fake_update(document: dict[str, Any]) -> Callable[..., Any]:
     return find_one_and_update
 
 
+_STAMPED_DIGEST = "sha256:abc"
+
+
+def _skills_collection(mock_mongo_database: MagicMock, *, stored: dict[str, Any] | None, matched: int = 1) -> AsyncMock:
+    collection = cast(AsyncMock, mock_mongo_database["plugin_skills"])
+    collection.find_one = AsyncMock(return_value=stored)
+    collection.update_one = AsyncMock(return_value=SimpleNamespace(matched_count=matched))
+    return collection
+
+
 class TestMongoStorage:
-    async def test_synced_skill_stores_tree_sha_and_leaves_digest_alone(self, mock_mongo_database: MagicMock) -> None:
+    async def test_skill_write_clears_the_stamp_because_content_changed(self, mock_mongo_database: MagicMock) -> None:
         loader = MongoPluginSkillLoader(database=mock_mongo_database)
-        stored: dict[str, Any] = {}
-        mock_mongo_database["plugin_skills"].find_one_and_update = _fake_update(stored)
-
-        doc = await loader.save_skill_with_tree_sha(
-            author="system", plugin_name="demo", skill_name="alpha", content="# body", tree_sha="e" * 40
-        )
-
-        assert stored["tree_sha"] == "e" * 40
-        assert doc.tree_sha == "e" * 40
-        assert doc.digest is not None
-        assert doc.digest.startswith("sha256:")
-
-    async def test_plain_save_clears_the_stamp_because_content_changed(self, mock_mongo_database: MagicMock) -> None:
-        loader = MongoPluginSkillLoader(database=mock_mongo_database)
-        stored: dict[str, Any] = {"tree_sha": "e" * 40}
+        stored: dict[str, Any] = {"tree_sha": "e" * 40, "tree_sha_digest": _STAMPED_DIGEST}
         mock_mongo_database["plugin_skills"].find_one_and_update = _fake_update(stored)
 
         doc = await loader.save_skill(author="user-1", plugin_name="demo", skill_name="alpha", content="# edited")
 
         assert stored["tree_sha"] is None
-        assert doc.tree_sha is None
+        assert stored["tree_sha_digest"] is None
+        assert doc.current_tree_sha is None
+
+    async def test_stamp_is_bound_to_the_digest_it_was_computed_for(self, mock_mongo_database: MagicMock) -> None:
+        loader = MongoPluginSkillLoader(database=mock_mongo_database)
+        collection = _skills_collection(mock_mongo_database, stored={"digest": _STAMPED_DIGEST})
+
+        stamped = await loader.set_skill_tree_sha(
+            author="system", plugin_name="demo", skill_name="alpha", tree_sha="e" * 40
+        )
+
+        assert stamped is True
+        filter_, update = collection.update_one.await_args.args
+        assert filter_["digest"] == _STAMPED_DIGEST
+        assert update == {"$set": {"tree_sha": "e" * 40, "tree_sha_digest": _STAMPED_DIGEST}}
+
+    @pytest.mark.parametrize(
+        ("stored", "matched"),
+        [
+            pytest.param(None, 1, id="skill-missing"),
+            pytest.param({"content": "c"}, 1, id="skill-has-no-digest"),
+            pytest.param({"digest": _STAMPED_DIGEST}, 0, id="skill-md-changed-between-read-and-write"),
+        ],
+    )
+    async def test_no_stamp_when_the_skill_cannot_be_matched(
+        self, mock_mongo_database: MagicMock, stored: dict[str, Any] | None, matched: int
+    ) -> None:
+        loader = MongoPluginSkillLoader(database=mock_mongo_database)
+        _skills_collection(mock_mongo_database, stored=stored, matched=matched)
+
+        stamped = await loader.set_skill_tree_sha(
+            author="system", plugin_name="demo", skill_name="alpha", tree_sha="e" * 40
+        )
+
+        assert stamped is False
+
+    @pytest.mark.parametrize("operation", ["save_resource", "delete_resource", "save_script", "delete_script"])
+    async def test_resource_and_script_writes_clear_the_stamp_first(
+        self, mock_mongo_database: MagicMock, operation: str
+    ) -> None:
+        loader = MongoPluginSkillLoader(database=mock_mongo_database)
+        skills = _skills_collection(mock_mongo_database, stored=None)
+        order: list[str] = []
+        skills.update_one.side_effect = lambda *_a, **_k: _logged(order, "clear", SimpleNamespace(matched_count=1))
+        for name in ("plugin_references", "plugin_scripts"):
+            collection = mock_mongo_database[name]
+            collection.find_one_and_update = AsyncMock(side_effect=lambda *_a, **_k: _raw(order))
+            collection.delete_one = AsyncMock(
+                side_effect=lambda *_a, **_k: _logged(order, "write", SimpleNamespace(deleted_count=1))
+            )
+        names = {"resource_name": "r.md"} if operation.endswith("resource") else {"script_name": "s.py"}
+        arguments: dict[str, Any] = {"author": "user-1", "plugin_name": "demo", "skill_name": "alpha", **names}
+        if operation.startswith("save"):
+            arguments.update(content="text", path="demo/alpha/x")
+
+        await getattr(loader, operation)(**arguments)
+
+        assert order == ["clear", "write"]
+        filter_, update = skills.update_one.await_args.args
+        assert filter_["tree_sha"] == {"$ne": None}
+        assert update == {"$set": {"tree_sha": None, "tree_sha_digest": None}}
+
+    @pytest.mark.parametrize(
+        ("tree_sha", "tree_sha_digest", "expected"),
+        [
+            pytest.param("e" * 40, "sha256:a", "e" * 40, id="skill-md-unchanged"),
+            pytest.param("e" * 40, "sha256:old", None, id="skill-md-changed-by-an-older-writer"),
+            pytest.param("e" * 40, None, None, id="stamp-without-its-digest"),
+            pytest.param(None, "sha256:a", None, id="no-stamp"),
+        ],
+    )
+    def test_stamp_is_only_current_while_skill_md_is_unchanged(
+        self, tree_sha: str | None, tree_sha_digest: str | None, expected: str | None
+    ) -> None:
+        doc = MongoPluginSkillDocument(
+            plugin_name="demo",
+            author="system",
+            skill_name="alpha",
+            content="c",
+            digest="sha256:a",
+            tree_sha=tree_sha,
+            tree_sha_digest=tree_sha_digest,
+        )
+
+        assert doc.current_tree_sha == expected
+        assert MongoPluginSkillLoader._summary_without_manifest(doc=doc).tree_sha == expected
 
     def test_document_stored_before_the_field_existed_loads_as_unknown(self) -> None:
         old = {"plugin_name": "demo", "skill_name": "alpha", "author": "system", "content": "c", "digest": "sha256:x"}
 
         doc = MongoPluginSkillDocument.from_mongo_dict(old)
 
-        assert doc.tree_sha is None
+        assert doc.current_tree_sha is None
         assert doc.digest == "sha256:x"
+
+
+def _logged(order: list[str], event: str, result: SimpleNamespace) -> SimpleNamespace:
+    order.append(event)
+    return result
+
+
+def _raw(order: list[str]) -> dict[str, Any]:
+    order.append("write")
+    return {
+        "author": "user-1",
+        "plugin_name": "demo",
+        "skill_name": "alpha",
+        "resource_name": "r.md",
+        "script_name": "s.py",
+        "content": "text",
+    }
 
 
 class _WiringContainer:
@@ -892,7 +1124,11 @@ class TestContainerWiring:
         summaries = {s.name: s for s in loader.list_skill_summaries(allowed_skills=set())}
         assert summaries["alpha"].tree_sha == _git(repo, "rev-parse", f"HEAD:{SKILL_A}")
 
-    def test_host_container_without_a_registered_source_still_gets_the_github_adapter(self) -> None:
-        source = _resolve_repository_revision_source(c=cast(IContainer, _WiringContainer()))
+    def test_host_container_without_a_registered_source_still_gets_the_github_adapter(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        with caplog.at_level(logging.INFO):
+            source = _resolve_repository_revision_source(c=cast(IContainer, _WiringContainer()))
 
         assert isinstance(source, GithubRepositoryRevisionSource)
+        assert "No RepositoryRevisionSource registered" in caplog.text

@@ -4,6 +4,8 @@ import logging
 import time
 from collections.abc import Sequence
 from collections.abc import Set as AbstractSet
+from concurrent.futures import ThreadPoolExecutor
+from functools import cached_property
 from pathlib import Path
 from threading import RLock
 from types import MappingProxyType
@@ -28,6 +30,7 @@ from langchain_ai_skills_framework.loaders.exceptions.skill_validation_error imp
 )
 from langchain_ai_skills_framework.loaders.github_directory_downloader import (
     GithubDirectoryDownloader,
+    GitLocation,
 )
 from langchain_ai_skills_framework.loaders.marketplace_plugin_manager import (
     MarketplacePluginManager,
@@ -64,6 +67,8 @@ if TYPE_CHECKING:
     from key_value.aio.stores.base import BaseStore
 
 logger = logging.getLogger(__name__)
+
+_GITHUB_SCHEME = "github://"
 
 _EMPTY_SNAPSHOT = SkillSnapshot(
     details_by_name=MappingProxyType({}),
@@ -448,13 +453,16 @@ class MarketplaceDirectoryLoader(SnapshotCacheMixin, SkillLoaderProtocol):
         )
         marketplace_exclude = self._normalize_set(values=self._environment_variables.plugins_marketplace_exclude)
 
-        cache_path = self._resolve_marketplace_path(
-            force=force_download,
-            include_directories=marketplace_include,
-            exclude_directories=marketplace_exclude or None,
-        )
-
-        revision = self._fetch_repository_revision()
+        # The revision lookup runs beside the download, so in the normal case it adds no wall time to the build.
+        # Both are synchronous, as the build already is; the lookup's own time budget bounds the worst case.
+        with ThreadPoolExecutor(max_workers=1, thread_name_prefix="marketplace-revision") as lookup:
+            pending_revision = lookup.submit(self._fetch_repository_revision)
+            cache_path = self._resolve_marketplace_path(
+                force=force_download,
+                include_directories=marketplace_include,
+                exclude_directories=marketplace_exclude or None,
+            )
+            revision = pending_revision.result()
 
         details_map: dict[str, SkillDetails] = {}
         summaries: list[SkillSummary] = []
@@ -618,7 +626,7 @@ class MarketplaceDirectoryLoader(SnapshotCacheMixin, SkillLoaderProtocol):
         Supports both local filesystem paths and github:// URIs.
         Local paths are used directly; github:// URIs are downloaded via fsspec.
         """
-        if not self._marketplace_uri.startswith("github://"):
+        if not self._is_github_marketplace:
             # Local filesystem path
             local_path = Path(self._marketplace_uri).expanduser().resolve()
             if not local_path.is_dir():
@@ -646,6 +654,15 @@ class MarketplaceDirectoryLoader(SnapshotCacheMixin, SkillLoaderProtocol):
         except ValueError as exc:
             raise SkillValidationError(f"Failed to download marketplace from '{self._marketplace_uri}': {exc}") from exc
 
+    @property
+    def _is_github_marketplace(self) -> bool:
+        return self._marketplace_uri.startswith(_GITHUB_SCHEME)
+
+    @cached_property
+    def _github_location(self) -> GitLocation:
+        """The marketplace URI parsed once; raises ``ValueError`` for a malformed ``github://`` URI."""
+        return GithubDirectoryDownloader.parse_github_uri(self._marketplace_uri)
+
     def _github_token(self) -> str | None:
         if self._token_provider is not None:
             return self._token_provider.get_token_sync()
@@ -653,10 +670,10 @@ class MarketplaceDirectoryLoader(SnapshotCacheMixin, SkillLoaderProtocol):
 
     def _fetch_repository_revision(self) -> RepositoryRevision | None:
         """Resolve the configured GitHub ref to git object ids; ``None`` (tree SHAs unknown) on any problem."""
-        if self._repository_revision_source is None or not self._marketplace_uri.startswith("github://"):
+        if self._repository_revision_source is None or not self._is_github_marketplace:
             return None
         try:
-            location = GithubDirectoryDownloader.parse_github_uri(self._marketplace_uri)
+            location = self._github_location
             return self._repository_revision_source.fetch(
                 owner=location.owner,
                 repository=location.repository,
@@ -674,7 +691,7 @@ class MarketplaceDirectoryLoader(SnapshotCacheMixin, SkillLoaderProtocol):
 
         Per-skill reasons are at DEBUG in ``RepositoryRevision.verified_tree_sha``. Nothing here names skill text.
         """
-        if self._repository_revision_source is None or not self._marketplace_uri.startswith("github://"):
+        if self._repository_revision_source is None or not self._is_github_marketplace:
             return
         stamped = sum(1 for summary in summaries if summary.tree_sha is not None)
         logger.info(
@@ -697,7 +714,7 @@ class MarketplaceDirectoryLoader(SnapshotCacheMixin, SkillLoaderProtocol):
         try:
             skill_dir = skill_md_path.resolve().parent
             relative = skill_dir.relative_to(cache_path.resolve()).as_posix()
-            source_prefix = GithubDirectoryDownloader.parse_github_uri(self._marketplace_uri).path.strip("/")
+            source_prefix = self._github_location.path.strip("/")
             repo_directory = f"{source_prefix}/{relative}" if source_prefix else relative
             return revision.verified_tree_sha(repo_directory=repo_directory, local_directory=skill_dir)
         except Exception:

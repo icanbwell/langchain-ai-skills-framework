@@ -111,31 +111,21 @@ class SkillSync:
         """
         details = self._shared.get_skill_details(skill_name=skill_name, plugin_name=plugin_name)
         folder = derive_folder_from_source_path(source_path=details.source_path)
-        if isinstance(self._store, TreeShaSkillWriter):
-            # Content and tree SHA go in one write so a stored stamp always matches the stored content.
-            await self._store.save_skill_with_tree_sha(
-                author=SYSTEM_USER_ID,
-                plugin_name=plugin_name,
-                skill_name=skill_name,
-                content=details.content,
-                tree_sha=details.summary.tree_sha,
-                modified_by=SYSTEM_USER_ID,
-                folder=folder,
-            )
-        else:
-            await self._store.save_skill(
-                author=SYSTEM_USER_ID,
-                plugin_name=plugin_name,
-                skill_name=skill_name,
-                content=details.content,
-                modified_by=SYSTEM_USER_ID,
-                folder=folder,
-            )
+        await self._store.save_skill(
+            author=SYSTEM_USER_ID,
+            plugin_name=plugin_name,
+            skill_name=skill_name,
+            content=details.content,
+            modified_by=SYSTEM_USER_ID,
+            folder=folder,
+        )
         await self._store.set_skill_state(
             author=SYSTEM_USER_ID, plugin_name=plugin_name, skill_name=skill_name, state="published"
         )
         result.skills_added += 1
         logger.debug("SkillSync: upserted skill '%s' from plugin '%s'.", skill_name, plugin_name)
+
+        listings_complete = True
 
         # Sync resources
         try:
@@ -143,6 +133,7 @@ class SkillSync:
         except Exception:  # noqa: BLE001 - failing to list resources must not block the rest of sync
             logger.debug("SkillSync: could not list resources for skill '%s'.", skill_name)
             resource_names = []
+            listings_complete = False
 
         for resource_name in resource_names:
             try:
@@ -177,6 +168,7 @@ class SkillSync:
         except Exception:  # noqa: BLE001 - failing to list scripts must not block the rest of sync
             logger.debug("SkillSync: could not list scripts for skill '%s'.", skill_name)
             script_names = []
+            listings_complete = False
 
         for script_name in script_names:
             try:
@@ -219,6 +211,52 @@ class SkillSync:
                     skill_name,
                 )
                 result.errors += 1
+
+        if listings_complete:
+            await self._stamp_tree_sha(
+                plugin_name=plugin_name,
+                skill_name=skill_name,
+                tree_sha=details.summary.tree_sha,
+                resource_names=resource_names,
+                script_names=script_names,
+            )
+
+    async def _stamp_tree_sha(
+        self,
+        *,
+        plugin_name: str,
+        skill_name: str,
+        tree_sha: str | None,
+        resource_names: Sequence[str],
+        script_names: Sequence[str],
+    ) -> None:
+        """Record the directory's tree SHA, but only when the stored copy has exactly the marketplace's files.
+
+        Runs last because every SKILL.md, resource and script write clears the stamp. A resource or script that
+        failed to sync, or one deleted upstream and still stored (sync only upserts), would make the stored copy
+        differ from the directory the SHA describes, so the stamp stays unset (unknown) in that case.
+        """
+        store = self._store
+        if tree_sha is None or not isinstance(store, TreeShaSkillWriter):
+            return
+        try:
+            stored_resources = set(
+                await store.list_resource_names(author=SYSTEM_USER_ID, plugin_name=plugin_name, skill_name=skill_name)
+            )
+            stored_scripts = set(
+                await store.list_script_names(author=SYSTEM_USER_ID, plugin_name=plugin_name, skill_name=skill_name)
+            )
+            if stored_resources != set(resource_names) or stored_scripts != set(script_names):
+                logger.info(
+                    "SkillSync: stored files of skill '%s' differ from the marketplace; leaving its tree SHA unset.",
+                    skill_name,
+                )
+                return
+            await store.set_skill_tree_sha(
+                author=SYSTEM_USER_ID, plugin_name=plugin_name, skill_name=skill_name, tree_sha=tree_sha
+            )
+        except Exception:
+            logger.warning("SkillSync: could not record the tree SHA of skill '%s'.", skill_name, exc_info=True)
 
     async def _sync_plugins(self, *, result: SyncResult) -> None:
         """Write plugin definitions (name, description, skills, MCP config) to MongoDB."""

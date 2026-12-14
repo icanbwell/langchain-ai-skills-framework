@@ -607,88 +607,46 @@ async def test_load_all_snapshot_raises_type_error_when_inner_store_lacks_it(his
 
 
 # ------------------------------------------------------------------
-# save_skill_with_tree_sha
+# set_skill_tree_sha
 # ------------------------------------------------------------------
 
 
 class _TreeShaInner:
     """Inner store with the optional tree-SHA write. Records what it was asked to write; no mocks."""
 
-    def __init__(self, *, exists: bool = False, fail: Exception | None = None) -> None:
-        self._exists = exists
-        self._fail = fail
-        self.tree_sha_writes: list[str | None] = []
-        self.plain_writes = 0
+    def __init__(self, *, stamps: bool = True) -> None:
+        self._stamps = stamps
+        self.stamped: list[str] = []
 
-    async def skill_exists(self, **_: object) -> bool:
-        return self._exists
-
-    async def save_skill_with_tree_sha(self, *, tree_sha: str | None, **_: object) -> MongoPluginSkillDocument:
-        if self._fail is not None:
-            raise self._fail
-        self.tree_sha_writes.append(tree_sha)
-        return _skill_document(tree_sha)
-
-    async def save_skill(self, **_: object) -> MongoPluginSkillDocument:
-        self.plain_writes += 1
-        return _skill_document(None)
+    async def set_skill_tree_sha(self, *, tree_sha: str, **_: object) -> bool:
+        self.stamped.append(tree_sha)
+        return self._stamps
 
 
-def _skill_document(tree_sha: str | None) -> MongoPluginSkillDocument:
-    return MongoPluginSkillDocument(
-        plugin_name="my-plugin", skill_name="my-skill", content="# Skill content", author="system", tree_sha=tree_sha
-    )
+_STAMP_ARGS = {"author": "system", "plugin_name": "my-plugin", "skill_name": "my-skill", "tree_sha": "e" * 40}
 
 
-_SAVE_ARGS = {"author": "system", "plugin_name": "my-plugin", "skill_name": "my-skill", "content": "# Skill content"}
-
-
-@pytest.mark.parametrize(
-    ("exists", "tree_sha", "expected_action"),
-    [(False, "e" * 40, "created"), (True, "e" * 40, "updated"), (True, None, "updated")],
-    ids=["new-skill", "existing-skill", "unknown-sha-still-written-to-clear-a-stale-one"],
-)
-async def test_tree_sha_reaches_a_capable_inner_store_in_one_tracked_write(
-    history_writer: AsyncMock, exists: bool, tree_sha: str | None, expected_action: str
+@pytest.mark.parametrize("inner_result", [True, False], ids=["stamped", "inner-store-declined"])
+async def test_tree_sha_is_forwarded_to_a_capable_inner_store_without_history(
+    history_writer: AsyncMock, inner_result: bool
 ) -> None:
-    inner = _TreeShaInner(exists=exists)
+    inner = _TreeShaInner(stamps=inner_result)
     store = HistoryTrackingPluginSkillStore(inner_store=cast(PluginSkillStore, inner), history_writer=history_writer)
 
-    doc = await store.save_skill_with_tree_sha(tree_sha=tree_sha, modified_by="system", **_SAVE_ARGS)
+    stamped = await store.set_skill_tree_sha(**_STAMP_ARGS)
 
-    assert inner.tree_sha_writes == [tree_sha]
-    assert inner.plain_writes == 0
-    assert doc.tree_sha == tree_sha
-    record = history_writer.write_skill_history.call_args.kwargs["record"]
-    assert record.action == expected_action
-    assert record.document_snapshot["tree_sha"] == tree_sha
+    assert stamped is inner_result
+    assert inner.stamped == ["e" * 40]
+    history_writer.write_skill_history.assert_not_awaited()
 
 
-async def test_inner_store_without_the_capability_gets_a_plain_tracked_save(
+async def test_inner_store_without_the_capability_is_left_unstamped_and_logged(
     inner_store: AsyncMock, history_writer: AsyncMock, caplog: pytest.LogCaptureFixture
 ) -> None:
     store = HistoryTrackingPluginSkillStore(inner_store=inner_store, history_writer=history_writer)
 
-    with caplog.at_level("DEBUG"):
-        await store.save_skill_with_tree_sha(tree_sha="e" * 40, **_SAVE_ARGS)
+    with caplog.at_level("INFO"):
+        stamped = await store.set_skill_tree_sha(**_STAMP_ARGS)
 
-    inner_store.save_skill.assert_awaited_once()
-    assert "tree_sha" not in inner_store.save_skill.call_args.kwargs
-    history_writer.write_skill_history.assert_awaited_once()
+    assert stamped is False
     assert "cannot store a tree SHA" in caplog.text
-
-
-async def test_failed_tree_sha_write_records_the_error_and_no_history(history_writer: AsyncMock) -> None:
-    error_writer = AsyncMock()
-    inner = _TreeShaInner(fail=RuntimeError("connection lost"))
-    store = HistoryTrackingPluginSkillStore(
-        inner_store=cast(PluginSkillStore, inner),
-        history_writer=history_writer,
-        error_writer=error_writer,
-    )
-
-    with pytest.raises(RuntimeError, match="connection lost"):
-        await store.save_skill_with_tree_sha(tree_sha="e" * 40, **_SAVE_ARGS)
-
-    assert error_writer.write_error.call_args.kwargs["record"].operation == "save"
-    history_writer.write_skill_history.assert_not_awaited()

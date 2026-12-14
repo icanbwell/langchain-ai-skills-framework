@@ -127,12 +127,6 @@ class RepositoryRevisionSource(Protocol):
         ...
 
 
-def git_blob_sha(*, content: bytes) -> str:
-    """Return the git blob SHA-1 of ``content`` (what ``git hash-object`` prints)."""
-    header = b"blob %d\0" % len(content)
-    return hashlib.sha1(header + content, usedforsecurity=False).hexdigest()
-
-
 def git_blob_sha_of_file(*, path: Path) -> str:
     """Return the git blob SHA-1 of a file, reading it in chunks so large files are never held in memory.
 

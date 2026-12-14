@@ -69,10 +69,13 @@ class SkillSummary:
     and two skills with identical directory content share a value. File paths and contents are checked against the
     commit locally; file modes come from git and are not checked (the download does not keep them). ``None`` means
     unknown: the skill did not come from a GitHub marketplace, the value could not be computed or verified, or the
-    document was stored before this field existed. ``None`` never means the skill is unversioned. On documents read
-    from MongoDB the value is the one written at the last ``SkillSync``; it is trustworthy only while every writer of
-    the collection runs a library version that writes it (an older writer can change content and leave it behind),
-    and a later edit to a skill's resources or scripts in MongoDB does not update it."""
+    document was stored before this field existed. ``None`` never means the skill is unversioned.
+
+    On skills read from MongoDB the value is written by ``SkillSync`` only after the skill's SKILL.md, resources and
+    scripts were all synced, and is cleared by any later write to them through this library version. It is also
+    dropped on read when SKILL.md changed since it was written (``MongoPluginSkillDocument.tree_sha_digest``), which
+    covers writers on an older version. An older writer's resource or script edit is not detected, so treat the value
+    as current for resources and scripts only once every writer of the collection runs a version that clears it."""
 
 
 @dataclass(frozen=True, slots=True)

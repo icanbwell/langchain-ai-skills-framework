@@ -4,7 +4,7 @@ import logging
 from collections.abc import Sequence
 from pathlib import Path
 
-from langchain_ai_skills_framework.loaders.plugin_skill_store import PluginSkillStore
+from langchain_ai_skills_framework.loaders.plugin_skill_store import PluginSkillStore, TreeShaSkillWriter
 from langchain_ai_skills_framework.loaders.script_path_resolver import resolve_script_file_path
 from langchain_ai_skills_framework.loaders.skill_loader_protocol import (
     SkillLoaderProtocol,
@@ -111,14 +111,26 @@ class SkillSync:
         """
         details = self._shared.get_skill_details(skill_name=skill_name, plugin_name=plugin_name)
         folder = derive_folder_from_source_path(source_path=details.source_path)
-        await self._store.save_skill(
-            author=SYSTEM_USER_ID,
-            plugin_name=plugin_name,
-            skill_name=skill_name,
-            content=details.content,
-            modified_by=SYSTEM_USER_ID,
-            folder=folder,
-        )
+        if isinstance(self._store, TreeShaSkillWriter):
+            # Content and tree SHA go in one write so a stored stamp always matches the stored content.
+            await self._store.save_skill_with_tree_sha(
+                author=SYSTEM_USER_ID,
+                plugin_name=plugin_name,
+                skill_name=skill_name,
+                content=details.content,
+                tree_sha=details.summary.tree_sha,
+                modified_by=SYSTEM_USER_ID,
+                folder=folder,
+            )
+        else:
+            await self._store.save_skill(
+                author=SYSTEM_USER_ID,
+                plugin_name=plugin_name,
+                skill_name=skill_name,
+                content=details.content,
+                modified_by=SYSTEM_USER_ID,
+                folder=folder,
+            )
         await self._store.set_skill_state(
             author=SYSTEM_USER_ID, plugin_name=plugin_name, skill_name=skill_name, state="published"
         )

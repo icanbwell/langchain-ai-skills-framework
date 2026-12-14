@@ -542,6 +542,7 @@ class MongoPluginSkillLoader:
         path: str | None = None,
         state: str | None = None,
         is_dynamic: bool = False,
+        tree_sha: str | None = None,
     ) -> MongoPluginSkillDocument:
         self._validate_author(author)
         normalized_name = self._normalize(skill_name)
@@ -578,6 +579,8 @@ class MongoPluginSkillLoader:
             "date_modified": now,
             "digest": digest,
             "size": size,
+            # Always written: any content write replaces the stamp, so a stale tree SHA can never outlive its content.
+            "tree_sha": tree_sha,
             "is_dynamic": is_dynamic,
             "metadata": self._extract_metadata(content=content),
         }
@@ -606,6 +609,28 @@ class MongoPluginSkillLoader:
         )
 
         return MongoPluginSkillDocument.from_mongo_dict(raw)
+
+    @_repairs_first
+    async def save_skill_with_tree_sha(
+        self,
+        *,
+        author: str,
+        plugin_name: str,
+        skill_name: str,
+        content: str,
+        tree_sha: str | None,
+        modified_by: str = "",
+        folder: str | None = None,
+    ) -> MongoPluginSkillDocument:
+        return await self.save_skill(
+            author=author,
+            plugin_name=plugin_name,
+            skill_name=skill_name,
+            content=content,
+            modified_by=modified_by,
+            folder=folder,
+            tree_sha=tree_sha,
+        )
 
     @_repairs_first
     async def set_skill_state(
@@ -1311,6 +1336,7 @@ class MongoPluginSkillLoader:
             required_external_servers=doc.required_external_servers,
             manifest=None,
             digest=doc.digest,
+            tree_sha=doc.tree_sha,
         )
 
     @_repairs_first
@@ -1353,6 +1379,7 @@ class MongoPluginSkillLoader:
             required_external_servers=doc.required_external_servers,
             manifest=manifest,
             digest=doc.digest,
+            tree_sha=doc.tree_sha,
             frontmatter=self._summary_frontmatter(content=doc.content),
         )
         return SkillDetails(
@@ -1461,6 +1488,7 @@ class MongoPluginSkillLoader:
                 required_external_servers=doc.required_external_servers,
                 manifest=manifest,
                 digest=doc.digest,
+                tree_sha=doc.tree_sha,
                 frontmatter=self._summary_frontmatter(content=doc.content),
             )
             detail = SkillDetails(

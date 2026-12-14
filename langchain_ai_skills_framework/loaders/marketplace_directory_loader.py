@@ -32,6 +32,10 @@ from langchain_ai_skills_framework.loaders.github_directory_downloader import (
 from langchain_ai_skills_framework.loaders.marketplace_plugin_manager import (
     MarketplacePluginManager,
 )
+from langchain_ai_skills_framework.loaders.repository_revision import (
+    RepositoryRevision,
+    RepositoryRevisionSource,
+)
 from langchain_ai_skills_framework.loaders.skill_loader_environment_variables import (
     SkillLoaderEnvironmentVariables,
 )
@@ -86,6 +90,7 @@ class MarketplaceDirectoryLoader(SnapshotCacheMixin, SkillLoaderProtocol):
         plugin_manager: MarketplacePluginManager | None = None,
         snapshot_cache_store: BaseStore | None = None,
         token_provider: GitHubTokenProvider | None = None,
+        repository_revision_source: RepositoryRevisionSource | None = None,
     ) -> None:
         self._identifier: UUID = uuid4()
         if environment_variables is None:
@@ -110,6 +115,7 @@ class MarketplaceDirectoryLoader(SnapshotCacheMixin, SkillLoaderProtocol):
         self._github_directory_downloader = github_directory_downloader
 
         self._token_provider = token_provider
+        self._repository_revision_source = repository_revision_source
         self._snapshot_cache_store = snapshot_cache_store
         self._snapshot_cache_collection = environment_variables.snapshot_cache_plugins_collection
         self._plugins_collection = environment_variables.plugin_definitions_snapshot_collection
@@ -448,6 +454,8 @@ class MarketplaceDirectoryLoader(SnapshotCacheMixin, SkillLoaderProtocol):
             exclude_directories=marketplace_exclude or None,
         )
 
+        revision = self._fetch_repository_revision()
+
         details_map: dict[str, SkillDetails] = {}
         summaries: list[SkillSummary] = []
         all_mcp_servers: list[PluginMcpServerEntry] = []
@@ -512,7 +520,14 @@ class MarketplaceDirectoryLoader(SnapshotCacheMixin, SkillLoaderProtocol):
                     continue
                 try:
                     skill: Skill = manager.load_skill(name=metadata.name)
-                    definition = self._map_skill(metadata=metadata, content=skill.content, plugin_name=entry.name)
+                    definition = self._map_skill(
+                        metadata=metadata,
+                        content=skill.content,
+                        plugin_name=entry.name,
+                        tree_sha=self._verified_tree_sha(
+                            revision=revision, skill_md_path=metadata.skill_path, cache_path=cache_path
+                        ),
+                    )
                 except Exception:
                     logger.exception(
                         "Marketplace: failed to load skill '%s' from plugin '%s'",
@@ -616,11 +631,7 @@ class MarketplaceDirectoryLoader(SnapshotCacheMixin, SkillLoaderProtocol):
         cache_path = Path(cache_folder) if cache_folder else Path(".marketplace-git-cache")
         cache_ttl = 0 if force else int(self._reload_ttl_seconds or 0)
 
-        github_token = (
-            self._token_provider.get_token_sync()
-            if self._token_provider is not None
-            else self._environment_variables.skills_github_token
-        )
+        github_token = self._github_token()
 
         try:
             return self._github_directory_downloader.download(
@@ -633,6 +644,49 @@ class MarketplaceDirectoryLoader(SnapshotCacheMixin, SkillLoaderProtocol):
             )
         except ValueError as exc:
             raise SkillValidationError(f"Failed to download marketplace from '{self._marketplace_uri}': {exc}") from exc
+
+    def _github_token(self) -> str | None:
+        if self._token_provider is not None:
+            return self._token_provider.get_token_sync()
+        return self._environment_variables.skills_github_token
+
+    def _fetch_repository_revision(self) -> RepositoryRevision | None:
+        """Resolve the configured GitHub ref to git object ids; ``None`` (tree SHAs unknown) on any problem."""
+        if self._repository_revision_source is None or not self._marketplace_uri.startswith("github://"):
+            return None
+        try:
+            location = GithubDirectoryDownloader.parse_github_uri(self._marketplace_uri)
+            return self._repository_revision_source.fetch(
+                owner=location.owner,
+                repository=location.repository,
+                ref=location.branch,
+                token=self._github_token(),
+            )
+        except Exception:  # noqa: BLE001 - tree SHAs are optional; no failure here may fail the snapshot
+            logger.warning(
+                "Marketplace: could not resolve repository revision; tree SHAs will be unknown", exc_info=True
+            )
+            return None
+
+    def _verified_tree_sha(
+        self,
+        *,
+        revision: RepositoryRevision | None,
+        skill_md_path: Path,
+        cache_path: Path,
+    ) -> str | None:
+        """Tree SHA of the skill directory, only if the downloaded files are exactly that revision's files."""
+        if revision is None:
+            return None
+        try:
+            skill_dir = skill_md_path.resolve().parent
+            relative = skill_dir.relative_to(cache_path.resolve()).as_posix()
+            source_prefix = GithubDirectoryDownloader.parse_github_uri(self._marketplace_uri).path.strip("/")
+            repo_directory = f"{source_prefix}/{relative}" if source_prefix else relative
+            return revision.verified_tree_sha(repo_directory=repo_directory, local_directory=skill_dir)
+        except Exception:  # noqa: BLE001 - tree SHAs are optional; no failure here may fail the snapshot
+            logger.warning("Marketplace: could not verify tree SHA for a skill; it will be unknown", exc_info=True)
+            return None
 
     def _find_plugin_dir_for_skill(self, details: SkillDetails) -> Path | None:
         """Walk up from the skill's source_path to find the plugin root."""
@@ -673,7 +727,13 @@ class MarketplaceDirectoryLoader(SnapshotCacheMixin, SkillLoaderProtocol):
         return None
 
     @staticmethod
-    def _map_skill(*, metadata: SkillMetadata, content: str, plugin_name: str | None = None) -> SkillDetails:
+    def _map_skill(
+        *,
+        metadata: SkillMetadata,
+        content: str,
+        plugin_name: str | None = None,
+        tree_sha: str | None = None,
+    ) -> SkillDetails:
         normalized_name = normalize_skill_name(value=metadata.name)
         if not normalized_name:
             raise SkillValidationError("Skill name must not be empty")
@@ -691,6 +751,7 @@ class MarketplaceDirectoryLoader(SnapshotCacheMixin, SkillLoaderProtocol):
             compatibility=None,
             metadata={"source": "marketplace", "plugin_name": plugin_name},
             allowed_tools=metadata.allowed_tools,
+            tree_sha=tree_sha,
         )
         return SkillDetails(
             summary=summary,

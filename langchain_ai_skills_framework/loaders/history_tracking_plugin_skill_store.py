@@ -13,6 +13,7 @@ from langchain_ai_skills_framework.loaders.plugin_skill_store import (
     AllAuthorsSnapshotStore,
     AllAuthorsSummaryPageStore,
     PluginSkillStore,
+    TreeShaSkillWriter,
 )
 from langchain_ai_skills_framework.loaders.schema_migrations import content_digest_and_size
 from langchain_ai_skills_framework.loaders.summary_page_cursor import DEFAULT_PAGE_LIMIT
@@ -103,20 +104,79 @@ class HistoryTrackingPluginSkillStore:
         path: str | None = None,
         state: str | None = None,
     ) -> MongoPluginSkillDocument:
+        return await self._save_tracked(
+            author=author,
+            plugin_name=plugin_name,
+            skill_name=skill_name,
+            content=content,
+            modified_by=modified_by,
+            folder=folder,
+            path=path,
+            state=state,
+            tree_sha=None,
+        )
+
+    async def save_skill_with_tree_sha(
+        self,
+        *,
+        author: str,
+        plugin_name: str,
+        skill_name: str,
+        content: str,
+        tree_sha: str | None,
+        modified_by: str = "",
+        folder: str | None = None,
+    ) -> MongoPluginSkillDocument:
+        return await self._save_tracked(
+            author=author,
+            plugin_name=plugin_name,
+            skill_name=skill_name,
+            content=content,
+            modified_by=modified_by,
+            folder=folder,
+            path=None,
+            state=None,
+            tree_sha=tree_sha,
+        )
+
+    async def _save_tracked(
+        self,
+        *,
+        author: str,
+        plugin_name: str,
+        skill_name: str,
+        content: str,
+        modified_by: str,
+        folder: str | None,
+        path: str | None,
+        state: str | None,
+        tree_sha: str | None,
+    ) -> MongoPluginSkillDocument:
         exists = await self._inner.skill_exists(author=author, plugin_name=plugin_name, skill_name=skill_name)
         action: Literal["created", "updated"] = "updated" if exists else "created"
 
         try:
-            doc = await self._inner.save_skill(
-                author=author,
-                plugin_name=plugin_name,
-                skill_name=skill_name,
-                content=content,
-                modified_by=modified_by,
-                folder=folder,
-                path=path,
-                state=state,
-            )
+            if tree_sha is not None and isinstance(self._inner, TreeShaSkillWriter):
+                doc = await self._inner.save_skill_with_tree_sha(
+                    author=author,
+                    plugin_name=plugin_name,
+                    skill_name=skill_name,
+                    content=content,
+                    tree_sha=tree_sha,
+                    modified_by=modified_by,
+                    folder=folder,
+                )
+            else:
+                doc = await self._inner.save_skill(
+                    author=author,
+                    plugin_name=plugin_name,
+                    skill_name=skill_name,
+                    content=content,
+                    modified_by=modified_by,
+                    folder=folder,
+                    path=path,
+                    state=state,
+                )
         except Exception as exc:
             await self._record_error(
                 operation="save",

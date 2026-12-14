@@ -11,6 +11,7 @@ from simple_container.environment.environment_variables import EnvironmentVariab
 from langchain_ai_skills_framework.executors.script_executor_protocol import (
     ScriptExecutorProtocol,
 )
+from langchain_ai_skills_framework.github.repository_revision_source import GithubRepositoryRevisionSource
 from langchain_ai_skills_framework.github.token_provider import (
     GitHubAppTokenProvider,
     GitHubTokenProvider,
@@ -113,6 +114,7 @@ def _build_shared_loader(
         github_directory_downloader=c.resolve(GithubDirectoryDownloader),
         snapshot_cache_store=snapshot_cache_store,
         token_provider=c.resolve(GitHubTokenProvider),
+        repository_revision_source=GithubRepositoryRevisionSource(),
     )
 
 
@@ -213,7 +215,6 @@ class LangchainAISkillsFrameworkContainerFactory:
         container: SimpleContainer,
         env_expansion_variables: Mapping[str, frozenset[str]] | None = None,
     ) -> SimpleContainer:
-
         container.singleton(
             GitHubTokenProvider,
             lambda c: _build_token_provider(c=c),

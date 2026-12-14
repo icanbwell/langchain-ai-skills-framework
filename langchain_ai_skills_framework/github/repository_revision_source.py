@@ -26,7 +26,12 @@ _CONNECT_TIMEOUT_SECONDS = 10.0
 _RETRYABLE_STATUS_CODES = frozenset({429, 500, 502, 503, 504})
 # GitHub signals a secondary rate limit as 403 plus Retry-After; a bare 403 is a permission error and not retried.
 _SECONDARY_RATE_LIMIT_STATUS = 403
-_COMMIT_SHA_PATTERN = re.compile(r"[0-9a-f]{40}")
+_SHA1_HEX_LENGTH = 40
+_COMMIT_SHA_PATTERN = re.compile(rf"[0-9a-f]{{{_SHA1_HEX_LENGTH}}}")
+# Entry types in GitHub's git tree listing: a directory, a file, and a submodule pointer.
+_TREE_ENTRY = "tree"
+_BLOB_ENTRY = "blob"
+_SUBMODULE_ENTRY = "commit"
 
 
 class GithubRepositoryRevisionSource:
@@ -147,11 +152,11 @@ class GithubRepositoryRevisionSource:
             kind, path, sha = entry.get("type"), entry.get("path"), entry.get("sha")
             if not isinstance(path, str) or not isinstance(sha, str):
                 continue
-            if kind == "tree":
+            if kind == _TREE_ENTRY:
                 trees[path] = sha
-            elif kind == "blob":
+            elif kind == _BLOB_ENTRY:
                 blobs[path] = sha
-            elif kind == "commit":
+            elif kind == _SUBMODULE_ENTRY:
                 submodules.append(path)
         return RepositoryRevision.of(
             commit_sha=commit_sha, directory_tree_shas=trees, file_blob_shas=blobs, submodule_paths=submodules

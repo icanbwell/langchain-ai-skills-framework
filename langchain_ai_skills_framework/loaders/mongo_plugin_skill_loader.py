@@ -493,9 +493,9 @@ class MongoPluginSkillLoader:
             if collection.name in (self._resources_collection.name, self._scripts_collection.name):
                 # The replacement changes a resource or script, so the skill's stamp no longer describes it.
                 await self._clear_tree_sha(
-                    author=str(stale.get("author")),
-                    plugin_name=str(stale.get("plugin_name")),
-                    normalized_skill=str(stale.get("skill_name")),
+                    author=str(stale["author"]),
+                    plugin_name=str(stale["plugin_name"]),
+                    normalized_skill=str(stale["skill_name"]),
                 )
             replacement = {k: v for k, v in stale.items() if k != "_id"}
             replacement.update(fields)

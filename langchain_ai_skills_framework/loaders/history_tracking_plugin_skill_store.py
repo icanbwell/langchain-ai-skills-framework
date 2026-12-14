@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import traceback as tb
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 from datetime import UTC, datetime
 from typing import Literal
 
@@ -108,12 +108,17 @@ class HistoryTrackingPluginSkillStore:
             author=author,
             plugin_name=plugin_name,
             skill_name=skill_name,
-            content=content,
             modified_by=modified_by,
-            folder=folder,
-            path=path,
-            state=state,
-            tree_sha=None,
+            write=lambda: self._inner.save_skill(
+                author=author,
+                plugin_name=plugin_name,
+                skill_name=skill_name,
+                content=content,
+                modified_by=modified_by,
+                folder=folder,
+                path=path,
+                state=state,
+            ),
         )
 
     async def save_skill_with_tree_sha(
@@ -127,16 +132,35 @@ class HistoryTrackingPluginSkillStore:
         modified_by: str = "",
         folder: str | None = None,
     ) -> MongoPluginSkillDocument:
-        return await self._save_tracked(
+        """Save content and tree SHA together when the wrapped store can; otherwise a plain save (SHA not stored)."""
+        inner = self._inner
+        if isinstance(inner, TreeShaSkillWriter):
+            return await self._save_tracked(
+                author=author,
+                plugin_name=plugin_name,
+                skill_name=skill_name,
+                modified_by=modified_by,
+                write=lambda: inner.save_skill_with_tree_sha(
+                    author=author,
+                    plugin_name=plugin_name,
+                    skill_name=skill_name,
+                    content=content,
+                    tree_sha=tree_sha,
+                    modified_by=modified_by,
+                    folder=folder,
+                ),
+            )
+        if tree_sha is not None:
+            logger.debug(
+                "Wrapped store cannot store a tree SHA; saving skill %s/%s without it", plugin_name, skill_name
+            )
+        return await self.save_skill(
             author=author,
             plugin_name=plugin_name,
             skill_name=skill_name,
             content=content,
             modified_by=modified_by,
             folder=folder,
-            path=None,
-            state=None,
-            tree_sha=tree_sha,
         )
 
     async def _save_tracked(
@@ -145,38 +169,15 @@ class HistoryTrackingPluginSkillStore:
         author: str,
         plugin_name: str,
         skill_name: str,
-        content: str,
         modified_by: str,
-        folder: str | None,
-        path: str | None,
-        state: str | None,
-        tree_sha: str | None,
+        write: Callable[[], Awaitable[MongoPluginSkillDocument]],
     ) -> MongoPluginSkillDocument:
+        """Run ``write`` against the wrapped store and record the history (or the error) for it."""
         exists = await self._inner.skill_exists(author=author, plugin_name=plugin_name, skill_name=skill_name)
         action: Literal["created", "updated"] = "updated" if exists else "created"
 
         try:
-            if tree_sha is not None and isinstance(self._inner, TreeShaSkillWriter):
-                doc = await self._inner.save_skill_with_tree_sha(
-                    author=author,
-                    plugin_name=plugin_name,
-                    skill_name=skill_name,
-                    content=content,
-                    tree_sha=tree_sha,
-                    modified_by=modified_by,
-                    folder=folder,
-                )
-            else:
-                doc = await self._inner.save_skill(
-                    author=author,
-                    plugin_name=plugin_name,
-                    skill_name=skill_name,
-                    content=content,
-                    modified_by=modified_by,
-                    folder=folder,
-                    path=path,
-                    state=state,
-                )
+            doc = await write()
         except Exception as exc:
             await self._record_error(
                 operation="save",

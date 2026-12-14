@@ -455,9 +455,12 @@ class MarketplaceDirectoryLoader(SnapshotCacheMixin, SkillLoaderProtocol):
 
         # The revision lookup runs beside the download, so in the normal case it adds no wall time to the build.
         # Both are synchronous, as the build already is; the lookup's own time budget bounds the worst case.
+        # The token is resolved once, here, and shared by both so a refreshing provider is not hit from two threads.
+        token = self._lookup_token()
         with ThreadPoolExecutor(max_workers=1, thread_name_prefix="marketplace-revision") as lookup:
-            pending_revision = lookup.submit(self._fetch_repository_revision, self._lookup_token())
+            pending_revision = lookup.submit(self._fetch_repository_revision, token)
             cache_path = self._resolve_marketplace_path(
+                github_token=token,
                 force=force_download,
                 include_directories=marketplace_include,
                 exclude_directories=marketplace_exclude or None,
@@ -617,6 +620,7 @@ class MarketplaceDirectoryLoader(SnapshotCacheMixin, SkillLoaderProtocol):
     def _resolve_marketplace_path(
         self,
         *,
+        github_token: str | None,
         force: bool,
         include_directories: AbstractSet[str] | None = None,
         exclude_directories: AbstractSet[str] | None = None,
@@ -639,8 +643,6 @@ class MarketplaceDirectoryLoader(SnapshotCacheMixin, SkillLoaderProtocol):
         cache_folder = self._environment_variables.plugins_marketplace_cache_folder
         cache_path = Path(cache_folder) if cache_folder else Path(".marketplace-git-cache")
         cache_ttl = 0 if force else int(self._reload_ttl_seconds or 0)
-
-        github_token = self._github_token()
 
         try:
             return self._github_directory_downloader.download(

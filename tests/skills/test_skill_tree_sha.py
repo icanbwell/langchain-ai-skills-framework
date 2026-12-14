@@ -726,7 +726,7 @@ class TestMarketplaceLoaderStamping:
         loader.list_skill_summaries(allowed_skills=set())
 
         assert source.last_token == "synthetic-token"
-        assert set(minted_on) == {threading.current_thread().name}
+        assert minted_on == [threading.current_thread().name]
 
     def test_lookup_runs_beside_the_download_not_after_it(self, repo: Path, tmp_path: Path) -> None:
         cache = _download(repo, tmp_path / "dl")
@@ -1001,6 +1001,16 @@ class TestSkillSyncCarriesTreeSha:
 
         assert store.stamps == []
 
+    async def test_real_marketplace_loader_value_is_what_gets_stamped(self, repo: Path, tmp_path: Path) -> None:
+        cache = _download(repo, tmp_path / "dl")
+        loader = _loader(cache, _FakeSource(revision=_revision(repo)))
+        store = _WriterStore()
+
+        await SkillSync(shared_loader=loader, user_store=cast(PluginSkillStore, store)).sync()
+
+        stamped = dict(store.stamps)
+        assert stamped["alpha"] == _git(repo, "rev-parse", f"HEAD:{SKILL_A}")
+
     async def test_store_without_the_optional_capability_still_syncs(self) -> None:
         store = _PlainStore()
 
@@ -1078,7 +1088,7 @@ class TestMongoStorage:
         skills.update_one.side_effect = lambda *_a, **_k: _logged(order, "clear", SimpleNamespace(matched_count=1))
         for name in ("plugin_references", "plugin_scripts"):
             collection = mock_mongo_database[name]
-            collection.find_one_and_update = AsyncMock(side_effect=lambda *_a, **_k: _raw(order))
+            collection.find_one_and_update = AsyncMock(side_effect=lambda *_a, **_k: _raw_logging_write(order))
             collection.delete_one = AsyncMock(
                 side_effect=lambda *_a, **_k: _logged(order, "write", SimpleNamespace(deleted_count=1))
             )
@@ -1133,7 +1143,7 @@ def _logged(order: list[str], event: str, result: SimpleNamespace) -> SimpleName
     return result
 
 
-def _raw(order: list[str]) -> dict[str, Any]:
+def _raw_logging_write(order: list[str]) -> dict[str, Any]:
     order.append("write")
     return {
         "author": "user-1",

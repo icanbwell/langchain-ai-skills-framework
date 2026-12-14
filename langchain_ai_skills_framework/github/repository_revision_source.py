@@ -1,8 +1,8 @@
 """GitHub REST adapter for ``RepositoryRevisionSource``.
 
 Two requests per revision (each retried up to 3 times), independent of the number of skills: resolve the ref to a
-commit SHA, then read the commit's whole git tree recursively. Every call has a timeout, retries are bounded with exponential backoff and full jitter,
-and nothing from a response body or the token is ever logged.
+commit SHA, then read the commit's whole git tree recursively. Every call has a timeout, retries are bounded with
+exponential backoff and full jitter, and nothing from a response body or the token is ever logged.
 """
 
 from __future__ import annotations
@@ -12,6 +12,7 @@ import random
 import re
 import time
 from collections.abc import Callable
+from http import HTTPStatus
 from urllib.parse import quote
 
 import httpx
@@ -181,7 +182,7 @@ class GithubRepositoryRevisionSource:
             except httpx.TransportError as exc:
                 failure = type(exc).__name__
             else:
-                if response.status_code == 200:
+                if response.status_code == HTTPStatus.OK:
                     return response
                 retry_after = _retry_after_seconds(response)
                 if response.status_code not in _RETRYABLE_STATUS_CODES and not (

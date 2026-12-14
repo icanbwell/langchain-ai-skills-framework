@@ -215,6 +215,7 @@ class LangchainAISkillsFrameworkContainerFactory:
         container: SimpleContainer,
         env_expansion_variables: Mapping[str, frozenset[str]] | None = None,
     ) -> SimpleContainer:
+
         container.singleton(
             GitHubTokenProvider,
             lambda c: _build_token_provider(c=c),

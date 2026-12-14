@@ -11,6 +11,7 @@ from simple_container.environment.environment_variables import EnvironmentVariab
 from langchain_ai_skills_framework.executors.script_executor_protocol import (
     ScriptExecutorProtocol,
 )
+from langchain_ai_skills_framework.github.repository_revision_source import GithubRepositoryRevisionSource
 from langchain_ai_skills_framework.github.token_provider import (
     GitHubAppTokenProvider,
     GitHubTokenProvider,
@@ -30,6 +31,7 @@ from langchain_ai_skills_framework.loaders.plugin_skill_store import PluginSkill
 from langchain_ai_skills_framework.loaders.plugin_skill_store_factory import (
     PluginSkillStoreFactory,
 )
+from langchain_ai_skills_framework.loaders.repository_revision import RepositoryRevisionSource
 from langchain_ai_skills_framework.loaders.skill_loader_environment_variables import (
     SkillLoaderEnvironmentVariables,
 )
@@ -81,6 +83,15 @@ def _build_key_value_store(*, c: IContainer) -> BaseStore:
     return MongoDBStore(url=url, db_name=env.mongo_skills_db_name)
 
 
+def _resolve_repository_revision_source(*, c: IContainer) -> RepositoryRevisionSource:
+    """Resolve the registered revision source; a host container that never registered one gets the GitHub adapter."""
+    try:
+        return c.resolve(RepositoryRevisionSource)
+    except ContainerError:
+        logger.info("No RepositoryRevisionSource registered; using the GitHub REST adapter for skill tree SHAs")
+        return GithubRepositoryRevisionSource()
+
+
 def _build_shared_loader(
     *,
     c: IContainer,
@@ -113,6 +124,7 @@ def _build_shared_loader(
         github_directory_downloader=c.resolve(GithubDirectoryDownloader),
         snapshot_cache_store=snapshot_cache_store,
         token_provider=c.resolve(GitHubTokenProvider),
+        repository_revision_source=_resolve_repository_revision_source(c=c),
     )
 
 
@@ -220,6 +232,8 @@ class LangchainAISkillsFrameworkContainerFactory:
         )
 
         container.singleton(GithubDirectoryDownloader, lambda c: GithubDirectoryDownloader())
+
+        container.singleton(RepositoryRevisionSource, lambda c: GithubRepositoryRevisionSource())
 
         container.singleton(
             MongoDatabaseFactory,

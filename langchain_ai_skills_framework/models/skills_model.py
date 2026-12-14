@@ -61,6 +61,26 @@ class SkillSummary:
     mapping, or the summary was built without the content (``MongoPluginSkillLoader.list_all_summaries_page`` reads
     no content, and marketplace directory skills do not populate it). Read it from ``SkillSnapshot`` /
     ``get_skill_details`` summaries."""
+    tree_sha: str | None = None
+    """Git tree SHA (40 hex characters) of this skill's whole directory, the value
+    ``git rev-parse <commit>:plugins/<plugin>/skills/<skill>`` prints. It covers every file under the directory
+    (SKILL.md, ``references/``, ``scripts/``) including file modes, so it changes when any of them changes, unlike
+    ``digest`` (SKILL.md only). It identifies content only: it says nothing about which commit or branch it came from,
+    and two skills with identical directory content share a value. File paths and contents are checked against the
+    commit locally; file modes come from git and are not checked (the download does not keep them). ``None`` means
+    unknown: the skill did not come from a GitHub marketplace, the value could not be computed or verified, or the
+    document was stored before this field existed. ``None`` never means the skill is unversioned.
+
+    On skills read from MongoDB the value is written by ``SkillSync`` only after the skill's SKILL.md, resources and
+    scripts were all synced, and is cleared by any later write to them through this library version. It is also
+    dropped on read when SKILL.md changed since it was written (``MongoPluginSkillDocument.tree_sha_digest``), which
+    covers writers on an older version. An older writer's resource or script edit is not detected, so treat the value
+    as current for resources and scripts only once every writer of the collection runs a version that clears it
+    (``baileyai`` and ``baileyai-skills-service`` write the same collections).
+
+    One narrow race remains: the stamp's compare-and-set covers SKILL.md only. If two pods sync different commits of
+    the same skill at once, one pod can write a resource between the other's SKILL.md save and its stamp, so the stamp
+    can describe a mixed directory. Do not rely on it while two pods may sync different revisions of one skill."""
 
 
 @dataclass(frozen=True, slots=True)

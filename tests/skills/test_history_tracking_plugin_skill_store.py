@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from typing import cast
 from unittest.mock import AsyncMock
 
 import pytest
@@ -9,6 +10,7 @@ import pytest
 from langchain_ai_skills_framework.loaders.history_tracking_plugin_skill_store import (
     HistoryTrackingPluginSkillStore,
 )
+from langchain_ai_skills_framework.loaders.plugin_skill_store import PluginSkillStore
 from langchain_ai_skills_framework.models.mongo_plugin_skill_document import (
     MongoPluginDefinitionDocument,
     MongoPluginResourceDocument,
@@ -602,3 +604,55 @@ async def test_load_all_snapshot_raises_type_error_when_inner_store_lacks_it(his
 
     with pytest.raises(TypeError, match="load_all_snapshot"):
         await store.load_all_snapshot()
+
+
+# ------------------------------------------------------------------
+# set_skill_tree_sha
+# ------------------------------------------------------------------
+
+
+class _TreeShaInner:
+    """Inner store with the optional tree-SHA write. Records what it was asked to write; no mocks."""
+
+    def __init__(self, *, stamps: bool = True) -> None:
+        self._stamps = stamps
+        self.stamped: list[str] = []
+
+    async def set_skill_tree_sha(self, *, tree_sha: str, **_: object) -> bool:
+        self.stamped.append(tree_sha)
+        return self._stamps
+
+
+_STAMP_ARGS = {
+    "author": "system",
+    "plugin_name": "my-plugin",
+    "skill_name": "my-skill",
+    "tree_sha": "e" * 40,
+    "digest": "sha256:abc",
+}
+
+
+@pytest.mark.parametrize("inner_result", [True, False], ids=["stamped", "inner-store-declined"])
+async def test_tree_sha_is_forwarded_to_a_capable_inner_store_without_history(
+    history_writer: AsyncMock, inner_result: bool
+) -> None:
+    inner = _TreeShaInner(stamps=inner_result)
+    store = HistoryTrackingPluginSkillStore(inner_store=cast(PluginSkillStore, inner), history_writer=history_writer)
+
+    stamped = await store.set_skill_tree_sha(**_STAMP_ARGS)
+
+    assert stamped is inner_result
+    assert inner.stamped == ["e" * 40]
+    history_writer.write_skill_history.assert_not_awaited()
+
+
+async def test_inner_store_without_the_capability_is_left_unstamped_and_logged(
+    inner_store: AsyncMock, history_writer: AsyncMock, caplog: pytest.LogCaptureFixture
+) -> None:
+    store = HistoryTrackingPluginSkillStore(inner_store=inner_store, history_writer=history_writer)
+
+    with caplog.at_level("INFO"):
+        stamped = await store.set_skill_tree_sha(**_STAMP_ARGS)
+
+    assert stamped is False
+    assert "cannot store a tree SHA" in caplog.text

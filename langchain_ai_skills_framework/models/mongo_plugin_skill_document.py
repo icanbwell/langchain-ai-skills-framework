@@ -92,6 +92,16 @@ class MongoPluginSkillDocument(BaseModel):
     )
     digest: str | None = Field(default=None, description="sha256:<hex> digest of `content`, computed at write time")
     size: int | None = Field(default=None, description="Byte size of `content` (UTF-8 encoded), computed at write time")
+    tree_sha: str | None = Field(
+        default=None,
+        description="Git tree SHA of the skill directory the stored files were synced from. Read it through "
+        "``current_tree_sha``, which also checks ``tree_sha_digest``. See ``SkillSummary.tree_sha`` for what it covers",
+    )
+    tree_sha_digest: str | None = Field(
+        default=None,
+        description="The ``digest`` that was stored when ``tree_sha`` was written; a different current digest means "
+        "SKILL.md changed since, for example through a writer on an older library version",
+    )
     is_dynamic: bool = Field(
         default=False,
         description="When True, this skill opts out of manifest computation (SEP-2640 dynamic-content escape hatch)",
@@ -119,6 +129,13 @@ class MongoPluginSkillDocument(BaseModel):
         default_factory=lambda: datetime.now(UTC),
         description="When the skill was last updated",
     )
+
+    @property
+    def current_tree_sha(self) -> str | None:
+        """``tree_sha`` if SKILL.md is unchanged since it was written, else ``None`` (unknown)."""
+        if self.tree_sha is not None and self.tree_sha_digest is not None and self.tree_sha_digest == self.digest:
+            return self.tree_sha
+        return None
 
     def to_mongo_dict(self) -> dict[str, Any]:
         data = self.model_dump()

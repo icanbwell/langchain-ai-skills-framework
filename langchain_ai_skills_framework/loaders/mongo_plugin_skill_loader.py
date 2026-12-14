@@ -490,6 +490,13 @@ class MongoPluginSkillLoader:
             and stale_modified > sibling_modified
         )
         if stale_wins:
+            if collection.name in (self._resources_collection.name, self._scripts_collection.name):
+                # The replacement changes a resource or script, so the skill's stamp no longer describes it.
+                await self._clear_tree_sha(
+                    author=str(stale["author"]),
+                    plugin_name=str(stale["plugin_name"]),
+                    normalized_skill=str(stale["skill_name"]),
+                )
             replacement = {k: v for k, v in stale.items() if k != "_id"}
             replacement.update(fields)
             replacement[sv] = self._schema_version
@@ -578,6 +585,10 @@ class MongoPluginSkillLoader:
             "date_modified": now,
             "digest": digest,
             "size": size,
+            # A SKILL.md write always clears the stamp; ``set_skill_tree_sha`` writes it again once the whole skill
+            # directory has been synced.
+            "tree_sha": None,
+            "tree_sha_digest": None,
             "is_dynamic": is_dynamic,
             "metadata": self._extract_metadata(content=content),
         }
@@ -606,6 +617,40 @@ class MongoPluginSkillLoader:
         )
 
         return MongoPluginSkillDocument.from_mongo_dict(raw)
+
+    @_repairs_first
+    async def set_skill_tree_sha(
+        self, *, author: str, plugin_name: str, skill_name: str, tree_sha: str, digest: str
+    ) -> bool:
+        """Record ``tree_sha`` for the stored SKILL.md with ``digest``; ``False`` if it is missing or has changed."""
+        self._validate_author(author)
+        normalized_name = self._normalize(skill_name)
+        # Compare-and-set on the caller's digest: a SKILL.md written since (by another pod or on another revision)
+        # is not stamped with this caller's SHA.
+        result = await self._skills_collection.update_one(
+            self._version_filter(
+                {"author": author, "plugin_name": plugin_name, "skill_name": normalized_name, "digest": digest}
+            ),
+            {"$set": {"tree_sha": tree_sha, "tree_sha_digest": digest}},
+        )
+        return result.matched_count > 0
+
+    async def _clear_tree_sha(self, *, author: str, plugin_name: str, normalized_skill: str) -> None:
+        """Drop the stamp before a resource or script write changes the skill directory it described.
+
+        Runs before the write so a failure in between leaves the stamp cleared (unknown), never stale.
+        """
+        await self._skills_collection.update_one(
+            self._version_filter(
+                {
+                    "author": author,
+                    "plugin_name": plugin_name,
+                    "skill_name": normalized_skill,
+                    "tree_sha": {"$ne": None},
+                }
+            ),
+            {"$set": {"tree_sha": None, "tree_sha_digest": None}},
+        )
 
     @_repairs_first
     async def set_skill_state(
@@ -696,6 +741,7 @@ class MongoPluginSkillLoader:
         self._validate_not_empty(plugin_name, "plugin_name")
         self._validate_not_empty(resource_name.strip(), "resource_name")
 
+        await self._clear_tree_sha(author=author, plugin_name=plugin_name, normalized_skill=normalized_skill)
         path = path.strip() if isinstance(path, str) and path.strip() else ""
         if not path:
             folder = await self._ensure_skill_folder(
@@ -755,6 +801,7 @@ class MongoPluginSkillLoader:
         """Delete one resource. ``modified_by`` is ignored by design (see :meth:`delete_skill`)."""
         self._validate_author(author)
         normalized_skill = self._normalize(skill_name)
+        await self._clear_tree_sha(author=author, plugin_name=plugin_name, normalized_skill=normalized_skill)
         result = await self._resources_collection.delete_one(
             self._version_filter(
                 {
@@ -870,6 +917,7 @@ class MongoPluginSkillLoader:
         self._validate_not_empty(plugin_name, "plugin_name")
         self._validate_not_empty(script_name.strip(), "script_name")
 
+        await self._clear_tree_sha(author=author, plugin_name=plugin_name, normalized_skill=normalized_skill)
         path = path.strip() if isinstance(path, str) and path.strip() else ""
         if not path:
             folder = await self._ensure_skill_folder(
@@ -964,6 +1012,7 @@ class MongoPluginSkillLoader:
         """Delete one script. ``modified_by`` is ignored by design (see :meth:`delete_skill`)."""
         self._validate_author(author)
         normalized_skill = self._normalize(skill_name)
+        await self._clear_tree_sha(author=author, plugin_name=plugin_name, normalized_skill=normalized_skill)
         filter_ = self._version_filter(
             {
                 "author": author,
@@ -1311,6 +1360,7 @@ class MongoPluginSkillLoader:
             required_external_servers=doc.required_external_servers,
             manifest=None,
             digest=doc.digest,
+            tree_sha=doc.current_tree_sha,
         )
 
     @_repairs_first
@@ -1353,6 +1403,7 @@ class MongoPluginSkillLoader:
             required_external_servers=doc.required_external_servers,
             manifest=manifest,
             digest=doc.digest,
+            tree_sha=doc.current_tree_sha,
             frontmatter=self._summary_frontmatter(content=doc.content),
         )
         return SkillDetails(
@@ -1461,6 +1512,7 @@ class MongoPluginSkillLoader:
                 required_external_servers=doc.required_external_servers,
                 manifest=manifest,
                 digest=doc.digest,
+                tree_sha=doc.current_tree_sha,
                 frontmatter=self._summary_frontmatter(content=doc.content),
             )
             detail = SkillDetails(

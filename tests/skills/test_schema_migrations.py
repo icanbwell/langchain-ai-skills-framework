@@ -67,6 +67,8 @@ def _matches(doc: Mapping[str, Any], query: Mapping[str, Any]) -> bool:
                 return False
             if "$nin" in cond and value in cond["$nin"]:
                 return False
+            if "$ne" in cond and value == cond["$ne"]:
+                return False
         elif value != cond:
             return False
     return True
@@ -495,3 +497,23 @@ async def test_too_many_unmigratable_documents_disable_repair(
 
     assert loader._auto_repair is False
     assert any("repair disabled" in r.message for r in caplog.records)
+
+
+async def test_stale_resource_replacing_the_current_one_clears_the_skill_tree_sha() -> None:
+    """The reconcile path rewrites a resource without going through save_resource, so it must drop the stamp too."""
+    db = _FakeDatabase()
+    skills = db["plugin_skills"]
+    skills.docs.append(_skill(CURRENT, _id="skill", tree_sha="e" * 40, tree_sha_digest="sha256:x"))
+    resource = {"author": "u1", "plugin_name": "p", "skill_name": "s", "resource_name": "r.md", "content": "c"}
+    db["plugin_references"].docs.extend(
+        [
+            {**resource, "_id": "old", "schema_version": 3, "date_modified": T2},
+            {**resource, "_id": "twin", "schema_version": CURRENT, "date_modified": T1},
+        ]
+    )
+    loader = MongoPluginSkillLoader(database=db)  # type: ignore[arg-type]
+
+    await loader.repair_stale_documents()
+
+    assert skills.docs[0]["tree_sha"] is None
+    assert skills.docs[0]["tree_sha_digest"] is None

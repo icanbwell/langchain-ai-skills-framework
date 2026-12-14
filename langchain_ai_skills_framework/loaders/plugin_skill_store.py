@@ -101,6 +101,25 @@ class AllAuthorsSummaryPageStore(Protocol):
 
 
 @runtime_checkable
+class TreeShaSkillWriter(Protocol):
+    """Optional capability: record the git tree SHA of the directory a stored skill was synced from.
+
+    Kept apart from ``PluginSkillStore`` so existing store implementations stay valid. A store that lacks it simply
+    never records a tree SHA.
+    """
+
+    async def set_skill_tree_sha(
+        self, *, author: str, plugin_name: str, skill_name: str, tree_sha: str, digest: str
+    ) -> bool:
+        """Record ``tree_sha`` for the stored SKILL.md whose digest is ``digest`` (the one the caller just saved).
+
+        Call it after the skill's content, resources and scripts are all written: every write to them clears the
+        stamp. Returns ``False`` (nothing stored) when the skill is missing or its SKILL.md is no longer that version.
+        """
+        ...
+
+
+@runtime_checkable
 class PluginSkillStore(Protocol):
     """Abstraction over plugin-scoped skill persistence.
 

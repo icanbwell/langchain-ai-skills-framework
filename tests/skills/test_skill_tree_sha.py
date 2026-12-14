@@ -146,10 +146,18 @@ class TestTreeShaMatchesGit:
     @pytest.mark.parametrize(
         ("edit", "changes_alpha", "changes_beta"),
         [
-            (lambda r: _write(r, f"{SKILL_A}/references/guide.md", "edited reference\n"), True, False),
-            (lambda r: _write(r, f"{SKILL_A}/SKILL.md", _skill_md("alpha", "Edited body.")), True, False),
-            (lambda r: _write(r, f"{SKILL_B}/SKILL.md", _skill_md("beta", "Edited body.")), False, True),
-            (lambda r: (r / SKILL_A / "scripts/run.sh").chmod(0o644), True, False),
+            (lambda repo_root: _write(repo_root, f"{SKILL_A}/references/guide.md", "edited reference\n"), True, False),
+            (
+                lambda repo_root: _write(repo_root, f"{SKILL_A}/SKILL.md", _skill_md("alpha", "Edited body.")),
+                True,
+                False,
+            ),
+            (
+                lambda repo_root: _write(repo_root, f"{SKILL_B}/SKILL.md", _skill_md("beta", "Edited body.")),
+                False,
+                True,
+            ),
+            (lambda repo_root: (repo_root / SKILL_A / "scripts/run.sh").chmod(0o644), True, False),
         ],
         ids=["reference-edit", "skill-md-edit", "sibling-edit", "mode-only-change"],
     )
@@ -178,9 +186,9 @@ class TestVerification:
     @pytest.mark.parametrize(
         "tamper",
         [
-            lambda d: (d / "references/guide.md").write_text("tampered\n"),
-            lambda d: (d / "extra.md").write_text("extra\n"),
-            lambda d: (d / "references/guide.md").unlink(),
+            lambda skill_dir: (skill_dir / "references/guide.md").write_text("tampered\n"),
+            lambda skill_dir: (skill_dir / "extra.md").write_text("extra\n"),
+            lambda skill_dir: (skill_dir / "references/guide.md").unlink(),
         ],
         ids=["changed-file", "extra-file", "missing-file"],
     )

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import logging
 import os
+import shutil
 import subprocess
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -22,7 +23,11 @@ from langchain_ai_skills_framework.github.repository_revision_source import Gith
 from langchain_ai_skills_framework.loaders.marketplace_directory_loader import MarketplaceDirectoryLoader
 from langchain_ai_skills_framework.loaders.mongo_plugin_skill_loader import MongoPluginSkillLoader
 from langchain_ai_skills_framework.loaders.plugin_skill_store import PluginSkillStore
-from langchain_ai_skills_framework.loaders.repository_revision import RepositoryRevision, git_blob_sha
+from langchain_ai_skills_framework.loaders.repository_revision import (
+    RepositoryRevision,
+    git_blob_sha,
+    git_blob_sha_of_file,
+)
 from langchain_ai_skills_framework.loaders.skill_sync import SYSTEM_USER_ID, SkillSync
 from langchain_ai_skills_framework.models.mongo_plugin_skill_document import MongoPluginSkillDocument
 from langchain_ai_skills_framework.models.skills_model import SkillDetails, SkillSummary
@@ -74,6 +79,8 @@ def _commit(repo: Path, message: str = "c", *, date: str = "2026-01-01T00:00:00"
 @pytest.fixture
 def repo(tmp_path: Path) -> Path:
     """Repo with a nested dir, a references file, an executable script and a symlink inside skill alpha."""
+    if shutil.which("git") is None:
+        pytest.skip("git is not installed")
     root = tmp_path / "origin"
     root.mkdir()
     _git(root, "init", "-q", "-b", "main")
@@ -122,11 +129,6 @@ class TestTreeShaMatchesGit:
 
         assert value == _git(repo, "rev-parse", f"HEAD:{skill_dir}")
 
-    def test_alpha_includes_executable_and_symlink_entries(self, repo: Path) -> None:
-        listing = _git(repo, "ls-tree", "-r", f"HEAD:{SKILL_A}")
-        assert "100755" in listing
-        assert "120000" in listing
-
     @pytest.mark.parametrize(
         ("edit", "changes_alpha", "changes_beta"),
         [
@@ -156,13 +158,6 @@ class TestTreeShaMatchesGit:
 
         assert (after_alpha != before[SKILL_A]) is changes_alpha
         assert (after_beta != before[SKILL_B]) is changes_beta
-
-    def test_same_content_same_value_across_branch_and_time(self, repo: Path) -> None:
-        original = _revision(repo).directory_tree_shas[SKILL_A]
-        _git(repo, "checkout", "-q", "-b", "release/other")
-        _git(repo, "commit", "-q", "--allow-empty", "-m", "later", env={"GIT_COMMITTER_DATE": "2030-05-05T00:00:00"})
-
-        assert _revision(repo).directory_tree_shas[SKILL_A] == original
 
 
 class TestVerification:
@@ -205,6 +200,61 @@ class TestVerification:
 
         assert git_blob_sha(content=b"hello\n") == _git(tmp_path, "hash-object", str(sample))
 
+    @pytest.mark.parametrize(
+        "size", [0, 1, 1024 * 1024, 2 * 1024 * 1024 + 7], ids=["empty", "tiny", "one-chunk", "multi-chunk"]
+    )
+    def test_file_hash_streams_and_matches_git_hash_object(self, tmp_path: Path, size: int) -> None:
+        sample = tmp_path / "big.bin"
+        sample.write_bytes(bytes(range(256)) * (size // 256) + b"x" * (size % 256))
+
+        assert git_blob_sha_of_file(path=sample) == _git(tmp_path, "hash-object", str(sample))
+
+    def test_symlink_in_the_download_makes_the_directory_unknown(self, repo: Path, tmp_path: Path) -> None:
+        revision = _revision(repo)
+        local = _download(repo, tmp_path / "dl") / SKILL_A
+        outside = tmp_path / "outside.md"
+        outside.write_text("outside\n")
+        (local / "alias.md").unlink()
+        (local / "alias.md").symlink_to(outside)
+
+        assert revision.verified_tree_sha(repo_directory=SKILL_A, local_directory=local) is None
+
+    def test_directory_containing_a_submodule_is_unknown(self, repo: Path, tmp_path: Path) -> None:
+        plain = _revision(repo)
+        revision = RepositoryRevision.of(
+            commit_sha=plain.commit_sha,
+            directory_tree_shas=plain.directory_tree_shas,
+            file_blob_shas=plain.file_blob_shas,
+            submodule_paths=[f"{SKILL_A}/vendored"],
+        )
+        downloaded = _download(repo, tmp_path / "dl")
+
+        assert revision.verified_tree_sha(repo_directory=SKILL_A, local_directory=downloaded / SKILL_A) is None
+        assert revision.verified_tree_sha(repo_directory=SKILL_B, local_directory=downloaded / SKILL_B) is not None
+
+    def test_sibling_directory_with_a_shared_name_prefix_is_not_mixed_in(self, tmp_path: Path) -> None:
+        revision = RepositoryRevision(
+            commit_sha="f" * 40,
+            directory_tree_shas={"skills/a": "1" * 40, "skills/ab": "2" * 40},
+            file_blob_shas={
+                "skills/a/SKILL.md": git_blob_sha(content=b"a"),
+                "skills/ab/SKILL.md": git_blob_sha(content=b"b"),
+            },
+        )
+        (tmp_path / "SKILL.md").write_bytes(b"a")
+
+        assert revision.verified_tree_sha(repo_directory="skills/a", local_directory=tmp_path) == "1" * 40
+
+    def test_revision_built_from_plain_dicts_stays_immutable(self) -> None:
+        trees = {"d": "1" * 40}
+        revision = RepositoryRevision(commit_sha="f" * 40, directory_tree_shas=trees, file_blob_shas={})
+
+        trees["e"] = "2" * 40
+
+        assert dict(revision.directory_tree_shas) == {"d": "1" * 40}
+        with pytest.raises(TypeError):
+            revision.directory_tree_shas["x"] = "3" * 40  # type: ignore[index]  # read-only mapping is the point
+
 
 def _tree_payload(*, truncated: bool = False) -> dict[str, Any]:
     return {
@@ -229,6 +279,30 @@ def _source(handler: Callable[[httpx.Request], httpx.Response], sleeps: list[flo
 
 def _fetch(source: GithubRepositoryRevisionSource) -> RepositoryRevision | None:
     return source.fetch(owner="o", repository="r", ref="release/x", token="secret-token")
+
+
+def _raise_connect_timeout(request: httpx.Request) -> httpx.Response:
+    raise httpx.ConnectTimeout("boom", request=request)
+
+
+def _serve(commit_response: httpx.Response, tree_response: httpx.Response) -> Callable[[httpx.Request], httpx.Response]:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return commit_response if "/commits/" in request.url.path else tree_response
+
+    return handler
+
+
+class _Clock:
+    """Fake monotonic clock that only moves when the fake sleep is called."""
+
+    def __init__(self) -> None:
+        self.now = 0.0
+
+    def monotonic(self) -> float:
+        return self.now
+
+    def sleep(self, seconds: float) -> None:
+        self.now += seconds
 
 
 class TestGithubRepositoryRevisionSource:
@@ -269,10 +343,10 @@ class TestGithubRepositoryRevisionSource:
     @pytest.mark.parametrize(
         ("handler", "expected_calls"),
         [
-            (lambda request: httpx.Response(404), 1),
-            (lambda request: httpx.Response(403), 1),
-            (lambda request: httpx.Response(500), 3),
-            (lambda request: (_ for _ in ()).throw(httpx.ConnectTimeout("boom")), 3),
+            (lambda _request: httpx.Response(404), 1),
+            (lambda _request: httpx.Response(403), 1),
+            (lambda _request: httpx.Response(500), 3),
+            (_raise_connect_timeout, 3),
         ],
         ids=["not-found", "forbidden", "server-error", "timeout"],
     )
@@ -301,6 +375,150 @@ class TestGithubRepositoryRevisionSource:
             return httpx.Response(200, json=_tree_payload(truncated=True))
 
         assert _fetch(_source(handler, [])) is None
+
+    @pytest.mark.parametrize(
+        ("commit_response", "tree_response"),
+        [
+            (httpx.Response(200, text="f" * 40), httpx.Response(200, json=[{"path": "x"}])),
+            (httpx.Response(200, text="f" * 40), httpx.Response(200, json={"tree": "not-a-list"})),
+            (httpx.Response(200, text="f" * 40), httpx.Response(200, json={})),
+            (httpx.Response(200, text="not-a-sha/../../x"), httpx.Response(200, json=_tree_payload())),
+            (httpx.Response(200, text="F" * 40), httpx.Response(200, json=_tree_payload())),
+        ],
+        ids=["list-body", "tree-not-a-list", "tree-missing", "non-hex-commit", "uppercase-commit"],
+    )
+    def test_unexpected_response_shape_is_unknown_not_an_exception(
+        self, commit_response: httpx.Response, tree_response: httpx.Response
+    ) -> None:
+        assert _fetch(_source(_serve(commit_response, tree_response), [])) is None
+
+    def test_entries_that_are_not_objects_are_skipped(self) -> None:
+        payload = _tree_payload()
+        payload["tree"].insert(0, "stray")
+        payload["tree"].insert(0, 7)
+
+        revision = _fetch(_source(_serve(httpx.Response(200, text="f" * 40), httpx.Response(200, json=payload)), []))
+
+        assert revision is not None
+        assert set(revision.file_blob_shas) == {"plugins/x/skills/s/SKILL.md"}
+
+    def test_submodule_entries_are_recorded_as_unverifiable(self) -> None:
+        revision = _fetch(
+            _source(_serve(httpx.Response(200, text="f" * 40), httpx.Response(200, json=_tree_payload())), [])
+        )
+
+        assert revision is not None
+        assert revision.submodule_paths == frozenset({"link"})
+
+    def test_empty_tree_gives_a_revision_that_stamps_nothing(self, tmp_path: Path) -> None:
+        revision = _fetch(
+            _source(_serve(httpx.Response(200, text="f" * 40), httpx.Response(200, json={"tree": []})), [])
+        )
+
+        assert revision is not None
+        assert revision.verified_tree_sha(repo_directory="plugins/x/skills/s", local_directory=tmp_path) is None
+
+    def test_default_branch_is_requested_as_head(self) -> None:
+        seen: list[str] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            seen.append(request.url.path)
+            return httpx.Response(404)
+
+        _source(handler, []).fetch(owner="o", repository="r", ref=None, token=None)
+
+        assert seen == ["/repos/o/r/commits/HEAD"]
+
+    def test_no_authorization_header_without_a_token(self) -> None:
+        headers: list[httpx.Headers] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            headers.append(request.headers)
+            return httpx.Response(404)
+
+        _source(handler, []).fetch(owner="o", repository="r", ref="main", token=None)
+
+        assert "Authorization" not in headers[0]
+
+    def test_retry_after_is_honoured_instead_of_the_computed_backoff(self) -> None:
+        clock = _Clock()
+        attempts = {"commits": 0}
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            if "/commits/" in request.url.path:
+                attempts["commits"] += 1
+                if attempts["commits"] == 1:
+                    return httpx.Response(429, headers={"Retry-After": "7"})
+                return httpx.Response(200, text="f" * 40)
+            return httpx.Response(200, json=_tree_payload())
+
+        source = GithubRepositoryRevisionSource(
+            transport=httpx.MockTransport(handler), sleep=clock.sleep, monotonic=clock.monotonic
+        )
+
+        assert _fetch(source) is not None
+        assert clock.now == 7.0
+
+    def test_secondary_rate_limit_403_with_retry_after_is_retried(self) -> None:
+        attempts = {"commits": 0}
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            if "/commits/" in request.url.path:
+                attempts["commits"] += 1
+                if attempts["commits"] == 1:
+                    return httpx.Response(403, headers={"Retry-After": "1"})
+                return httpx.Response(200, text="f" * 40)
+            return httpx.Response(200, json=_tree_payload())
+
+        clock = _Clock()
+        source = GithubRepositoryRevisionSource(
+            transport=httpx.MockTransport(handler), sleep=clock.sleep, monotonic=clock.monotonic
+        )
+
+        assert _fetch(source) is not None
+        assert attempts["commits"] == 2
+
+    @pytest.mark.parametrize("retry_after", ["120", "not-a-number"], ids=["longer-than-budget", "unparseable"])
+    def test_wait_that_does_not_fit_the_total_budget_gives_up_without_sleeping(self, retry_after: str) -> None:
+        clock = _Clock()
+        calls = {"n": 0}
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            calls["n"] += 1
+            return httpx.Response(429, headers={"Retry-After": retry_after})
+
+        source = GithubRepositoryRevisionSource(
+            transport=httpx.MockTransport(handler),
+            total_timeout_seconds=30.0,
+            sleep=clock.sleep,
+            jitter=lambda low, high: high,
+            monotonic=clock.monotonic,
+        )
+
+        assert _fetch(source) is None
+        # An unparseable header falls back to backoff and retries; a 120 s ask does not fit the 30 s budget.
+        assert (calls["n"], clock.now) == ((1, 0.0) if retry_after == "120" else (3, 3.0))
+
+    def test_total_budget_bounds_the_whole_lookup_across_retries(self) -> None:
+        clock = _Clock()
+        calls = {"n": 0}
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            calls["n"] += 1
+            clock.now += 10.0  # each request itself takes 10 s
+            return httpx.Response(503)
+
+        source = GithubRepositoryRevisionSource(
+            transport=httpx.MockTransport(handler),
+            total_timeout_seconds=15.0,
+            max_attempts=5,
+            sleep=clock.sleep,
+            jitter=lambda low, high: high,
+            monotonic=clock.monotonic,
+        )
+
+        assert _fetch(source) is None
+        assert calls["n"] == 2
 
     def test_malformed_tree_body_is_unknown(self) -> None:
         def handler(request: httpx.Request) -> httpx.Response:

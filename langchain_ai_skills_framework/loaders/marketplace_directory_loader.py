@@ -456,7 +456,7 @@ class MarketplaceDirectoryLoader(SnapshotCacheMixin, SkillLoaderProtocol):
         # The revision lookup runs beside the download, so in the normal case it adds no wall time to the build.
         # Both are synchronous, as the build already is; the lookup's own time budget bounds the worst case.
         with ThreadPoolExecutor(max_workers=1, thread_name_prefix="marketplace-revision") as lookup:
-            pending_revision = lookup.submit(self._fetch_repository_revision)
+            pending_revision = lookup.submit(self._fetch_repository_revision, self._lookup_token())
             cache_path = self._resolve_marketplace_path(
                 force=force_download,
                 include_directories=marketplace_include,
@@ -668,7 +668,15 @@ class MarketplaceDirectoryLoader(SnapshotCacheMixin, SkillLoaderProtocol):
             return self._token_provider.get_token_sync()
         return self._environment_variables.skills_github_token
 
-    def _fetch_repository_revision(self) -> RepositoryRevision | None:
+    def _lookup_token(self) -> str | None:
+        """Resolve the GitHub token once, on the calling thread, so the worker thread never mints one concurrently."""
+        try:
+            return self._github_token()
+        except Exception as exc:  # noqa: BLE001 - best-effort lookup must never fail a snapshot build
+            logger.warning("Marketplace: could not resolve GitHub token for revision lookup (%s)", type(exc).__name__)
+            return None
+
+    def _fetch_repository_revision(self, token: str | None) -> RepositoryRevision | None:
         """Resolve the configured GitHub ref to git object ids; ``None`` (tree SHAs unknown) on any problem."""
         if self._repository_revision_source is None or not self._is_github_marketplace:
             return None
@@ -678,11 +686,12 @@ class MarketplaceDirectoryLoader(SnapshotCacheMixin, SkillLoaderProtocol):
                 owner=location.owner,
                 repository=location.repository,
                 ref=location.branch,
-                token=self._github_token(),
+                token=token,
             )
-        except Exception:
+        except Exception as exc:  # noqa: BLE001 - best-effort lookup must never fail a snapshot build
             logger.warning(
-                "Marketplace: could not resolve repository revision; tree SHAs will be unknown", exc_info=True
+                "Marketplace: could not resolve repository revision; tree SHAs will be unknown (%s)",
+                type(exc).__name__,
             )
             return None
 
@@ -717,8 +726,10 @@ class MarketplaceDirectoryLoader(SnapshotCacheMixin, SkillLoaderProtocol):
             source_prefix = self._github_location.path.strip("/")
             repo_directory = f"{source_prefix}/{relative}" if source_prefix else relative
             return revision.verified_tree_sha(repo_directory=repo_directory, local_directory=skill_dir)
-        except Exception:
-            logger.warning("Marketplace: could not verify tree SHA for a skill; it will be unknown", exc_info=True)
+        except Exception as exc:  # noqa: BLE001 - best-effort lookup must never fail a snapshot build
+            logger.warning(
+                "Marketplace: could not verify tree SHA for a skill; it will be unknown (%s)", type(exc).__name__
+            )
             return None
 
     def _find_plugin_dir_for_skill(self, details: SkillDetails) -> Path | None:

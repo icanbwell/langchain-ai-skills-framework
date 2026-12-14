@@ -547,26 +547,41 @@ class TestGithubRepositoryRevisionSource:
         assert _fetch(source) is not None
         assert attempts["commits"] == 2
 
-    @pytest.mark.parametrize("retry_after", ["120", "not-a-number"], ids=["longer-than-budget", "unparseable"])
-    def test_wait_that_does_not_fit_the_total_budget_gives_up_without_sleeping(self, retry_after: str) -> None:
+    def test_retry_after_longer_than_the_total_budget_gives_up_without_sleeping(self) -> None:
         clock = _Clock()
         calls = {"n": 0}
 
         def handler(request: httpx.Request) -> httpx.Response:
             calls["n"] += 1
-            return httpx.Response(429, headers={"Retry-After": retry_after})
+            return httpx.Response(429, headers={"Retry-After": "120"})
 
         source = GithubRepositoryRevisionSource(
             transport=httpx.MockTransport(handler),
             total_timeout_seconds=30.0,
+            sleep=clock.sleep,
+            monotonic=clock.monotonic,
+        )
+
+        assert _fetch(source) is None
+        assert (calls["n"], clock.now) == (1, 0.0)
+
+    def test_unparseable_retry_after_falls_back_to_backoff_and_retries(self) -> None:
+        clock = _Clock()
+        calls = {"n": 0}
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            calls["n"] += 1
+            return httpx.Response(429, headers={"Retry-After": "not-a-number"})
+
+        source = GithubRepositoryRevisionSource(
+            transport=httpx.MockTransport(handler),
             sleep=clock.sleep,
             jitter=lambda low, high: high,
             monotonic=clock.monotonic,
         )
 
         assert _fetch(source) is None
-        # An unparseable header falls back to backoff and retries; a 120 s ask does not fit the 30 s budget.
-        assert (calls["n"], clock.now) == ((1, 0.0) if retry_after == "120" else (3, 3.0))
+        assert (calls["n"], clock.now) == (3, 3.0)
 
     def test_total_budget_bounds_the_whole_lookup_across_retries(self) -> None:
         clock = _Clock()
@@ -668,6 +683,25 @@ class TestMarketplaceLoaderStamping:
 
         assert source.last_token == "synthetic-token"
         assert downloader.download.call_args.kwargs["github_token"] == "synthetic-token"
+
+    def test_token_is_resolved_once_on_the_calling_thread(self, repo: Path, tmp_path: Path) -> None:
+        cache = _download(repo, tmp_path / "dl")
+        source = _FakeSource(revision=_revision(repo))
+        minted_on: list[str] = []
+
+        class _Provider:
+            async def get_token(self) -> str:
+                return "synthetic-token"
+
+            def get_token_sync(self) -> str:
+                minted_on.append(threading.current_thread().name)
+                return "synthetic-token"
+
+        loader = _loader(cache, source, token_provider=cast(Any, _Provider()))
+        loader.list_skill_summaries(allowed_skills=set())
+
+        assert source.last_token == "synthetic-token"
+        assert set(minted_on) == {threading.current_thread().name}
 
     def test_lookup_runs_beside_the_download_not_after_it(self, repo: Path, tmp_path: Path) -> None:
         cache = _download(repo, tmp_path / "dl")
@@ -821,6 +855,11 @@ def _stored(tree_sha: str | None = None) -> MongoPluginSkillDocument:
     )
 
 
+def _saved_skill() -> Any:
+    """What ``save_skill`` returns to SkillSync: the stored document, whose digest the stamp is bound to."""
+    return SimpleNamespace(digest="sha256:abc")
+
+
 class _PlainStore:
     """In-memory store without the optional tree-SHA write. Implements only what SkillSync calls."""
 
@@ -829,7 +868,7 @@ class _PlainStore:
 
     async def save_skill(self, *, skill_name: str, **_: object) -> Any:
         self.events.append(f"save_skill:{skill_name}")
-        return _stored()
+        return _saved_skill()
 
     async def set_skill_state(self, **_: object) -> Any:
         self.events.append("set_skill_state")
@@ -852,13 +891,14 @@ class _WriterStore(_PlainStore):
         self,
         *,
         extra_resources: tuple[str, ...] = (),
+        extra_scripts: tuple[str, ...] = (),
         failing_resource: str | None = None,
         list_fails: bool = False,
     ) -> None:
         super().__init__()
         self.stamps: list[tuple[str, str]] = []
         self._resources: set[str] = set(extra_resources)
-        self._scripts: set[str] = set()
+        self._scripts: set[str] = set(extra_scripts)
         self._failing_resource = failing_resource
         self._list_fails = list_fails
 
@@ -880,8 +920,9 @@ class _WriterStore(_PlainStore):
     async def list_script_names(self, **_: object) -> list[str]:
         return sorted(self._scripts)
 
-    async def set_skill_tree_sha(self, *, skill_name: str, tree_sha: str, **_: object) -> bool:
+    async def set_skill_tree_sha(self, *, skill_name: str, tree_sha: str, digest: str, **_: object) -> bool:
         self.events.append("set_skill_tree_sha")
+        assert digest == "sha256:abc"  # the digest save_skill returned, not one re-read later
         self.stamps.append((skill_name, tree_sha))
         return True
 
@@ -919,6 +960,11 @@ class TestSkillSyncCarriesTreeSha:
         [
             pytest.param(_WriterStore(), None, id="tree-sha-unknown"),
             pytest.param(_WriterStore(failing_resource="r1.md"), "e" * 40, id="a-resource-failed-to-sync"),
+            pytest.param(
+                _WriterStore(extra_resources=("r1.md",), failing_resource="r1.md"),
+                "e" * 40,
+                id="a-stored-resource-kept-old-content-after-failed-save",
+            ),
             pytest.param(_WriterStore(extra_resources=("gone.md",)), "e" * 40, id="file-deleted-upstream-still-stored"),
             pytest.param(_WriterStore(list_fails=True), "e" * 40, id="stored-names-unreadable"),
         ],
@@ -974,12 +1020,12 @@ class TestMongoStorage:
         assert stored["tree_sha_digest"] is None
         assert doc.current_tree_sha is None
 
-    async def test_stamp_is_bound_to_the_digest_it_was_computed_for(self, mock_mongo_database: MagicMock) -> None:
+    async def test_stamp_is_bound_to_the_digest_the_caller_saved(self, mock_mongo_database: MagicMock) -> None:
         loader = MongoPluginSkillLoader(database=mock_mongo_database)
-        collection = _skills_collection(mock_mongo_database, stored={"digest": _STAMPED_DIGEST})
+        collection = _skills_collection(mock_mongo_database, stored=None)
 
         stamped = await loader.set_skill_tree_sha(
-            author="system", plugin_name="demo", skill_name="alpha", tree_sha="e" * 40
+            author="system", plugin_name="demo", skill_name="alpha", tree_sha="e" * 40, digest=_STAMPED_DIGEST
         )
 
         assert stamped is True
@@ -987,22 +1033,12 @@ class TestMongoStorage:
         assert filter_["digest"] == _STAMPED_DIGEST
         assert update == {"$set": {"tree_sha": "e" * 40, "tree_sha_digest": _STAMPED_DIGEST}}
 
-    @pytest.mark.parametrize(
-        ("stored", "matched"),
-        [
-            pytest.param(None, 1, id="skill-missing"),
-            pytest.param({"content": "c"}, 1, id="skill-has-no-digest"),
-            pytest.param({"digest": _STAMPED_DIGEST}, 0, id="skill-md-changed-between-read-and-write"),
-        ],
-    )
-    async def test_no_stamp_when_the_skill_cannot_be_matched(
-        self, mock_mongo_database: MagicMock, stored: dict[str, Any] | None, matched: int
-    ) -> None:
+    async def test_no_stamp_when_the_skill_is_missing_or_was_rewritten(self, mock_mongo_database: MagicMock) -> None:
         loader = MongoPluginSkillLoader(database=mock_mongo_database)
-        _skills_collection(mock_mongo_database, stored=stored, matched=matched)
+        _skills_collection(mock_mongo_database, stored=None, matched=0)
 
         stamped = await loader.set_skill_tree_sha(
-            author="system", plugin_name="demo", skill_name="alpha", tree_sha="e" * 40
+            author="system", plugin_name="demo", skill_name="alpha", tree_sha="e" * 40, digest=_STAMPED_DIGEST
         )
 
         assert stamped is False

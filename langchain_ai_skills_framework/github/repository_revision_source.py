@@ -1,7 +1,7 @@
 """GitHub REST adapter for ``RepositoryRevisionSource``.
 
-Two calls per revision, independent of the number of skills: resolve the ref to a commit SHA, then read the commit's
-whole git tree recursively. Every call has a timeout, retries are bounded with exponential backoff and full jitter,
+Two requests per revision (each retried up to 3 times), independent of the number of skills: resolve the ref to a
+commit SHA, then read the commit's whole git tree recursively. Every call has a timeout, retries are bounded with exponential backoff and full jitter,
 and nothing from a response body or the token is ever logged.
 """
 
@@ -24,6 +24,8 @@ _DEFAULT_API_BASE = "https://api.github.com"
 _API_VERSION = "2022-11-28"
 _CONNECT_TIMEOUT_SECONDS = 10.0
 _RETRYABLE_STATUS_CODES = frozenset({429, 500, 502, 503, 504})
+# GitHub signals a secondary rate limit as 403 plus Retry-After; a bare 403 is a permission error and not retried.
+_SECONDARY_RATE_LIMIT_STATUS = 403
 _COMMIT_SHA_PATTERN = re.compile(r"[0-9a-f]{40}")
 
 
@@ -74,6 +76,12 @@ class GithubRepositoryRevisionSource:
         token: str | None,
     ) -> RepositoryRevision | None:
         """Read the commit ``ref`` points at (``None`` means the default branch) and its recursive git tree.
+
+        Args:
+            owner: Repository owner.
+            repository: Repository name.
+            ref: Branch, tag or commit to resolve; ``None`` means the default branch.
+            token: Optional bearer token, sent only in the Authorization header and never logged.
 
         Returns ``None`` (tree SHAs unknown) on any failure, including a truncated tree; nothing is raised for a
         problem with GitHub or its response.
@@ -172,7 +180,7 @@ class GithubRepositoryRevisionSource:
                     return response
                 retry_after = _retry_after_seconds(response)
                 if response.status_code not in _RETRYABLE_STATUS_CODES and not (
-                    response.status_code == 403 and retry_after is not None
+                    response.status_code == _SECONDARY_RATE_LIMIT_STATUS and retry_after is not None
                 ):
                     logger.warning(
                         "GitHub returned HTTP %d for %s; tree SHAs will be unknown", response.status_code, repo_label

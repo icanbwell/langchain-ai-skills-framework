@@ -35,7 +35,7 @@ from langchain_ai_skills_framework.environment.environment_variables import (
     LangchainAISkillsFrameworkEnvironmentVariables,
 )
 from langchain_ai_skills_framework.github.repository_revision_source import GithubRepositoryRevisionSource
-from langchain_ai_skills_framework.github.token_provider import StaticTokenProvider
+from langchain_ai_skills_framework.github.token_provider import GitHubTokenProvider, StaticTokenProvider
 from langchain_ai_skills_framework.loaders.github_directory_downloader import GithubDirectoryDownloader
 from langchain_ai_skills_framework.loaders.marketplace_directory_loader import MarketplaceDirectoryLoader
 from langchain_ai_skills_framework.loaders.mongo_plugin_skill_loader import MongoPluginSkillLoader
@@ -209,6 +209,30 @@ class TestVerification:
 
         assert revision.verified_tree_sha(repo_directory=SKILL_A, local_directory=local) is None
 
+    def test_unreadable_directory_is_unknown(self, repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        revision = _revision(repo)
+        local = _download(repo, tmp_path / "dl") / SKILL_A
+
+        def unreadable(*, path: Path) -> str:
+            raise OSError("permission denied")
+
+        monkeypatch.setattr(
+            "langchain_ai_skills_framework.loaders.repository_revision.git_blob_sha_of_file", unreadable
+        )
+
+        assert revision.verified_tree_sha(repo_directory=SKILL_A, local_directory=local) is None
+
+    def test_file_that_grows_while_being_hashed_is_rejected(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        target = tmp_path / "f.md"
+        target.write_bytes(b"abc")
+        real_stat = Path.stat
+        monkeypatch.setattr(Path, "stat", lambda self, **kw: SimpleNamespace(st_size=real_stat(self, **kw).st_size + 1))
+
+        with pytest.raises(OSError, match="changed while hashing"):
+            git_blob_sha_of_file(path=target)
+
     def test_pycache_left_by_running_a_script_is_ignored(self, repo: Path, tmp_path: Path) -> None:
         revision = _revision(repo)
         local = _download(repo, tmp_path / "dl") / SKILL_A
@@ -333,6 +357,16 @@ class _Clock:
 
     def sleep(self, seconds: float) -> None:
         self.now += seconds
+
+
+def _clocked_source(
+    handler: Callable[[httpx.Request], httpx.Response], clock: _Clock, **overrides: Any
+) -> GithubRepositoryRevisionSource:
+    """A source whose sleeping and time both run on ``clock``, so retry budgets are tested without waiting."""
+    options: dict[str, Any] = {"jitter": lambda low, high: high, **overrides}
+    return GithubRepositoryRevisionSource(
+        transport=httpx.MockTransport(handler), sleep=clock.sleep, monotonic=clock.monotonic, **options
+    )
 
 
 class TestGithubRepositoryRevisionSource:
@@ -555,12 +589,7 @@ class TestGithubRepositoryRevisionSource:
             calls["n"] += 1
             return httpx.Response(429, headers={"Retry-After": "120"})
 
-        source = GithubRepositoryRevisionSource(
-            transport=httpx.MockTransport(handler),
-            total_timeout_seconds=30.0,
-            sleep=clock.sleep,
-            monotonic=clock.monotonic,
-        )
+        source = _clocked_source(handler, clock, total_timeout_seconds=30.0)
 
         assert _fetch(source) is None
         assert (calls["n"], clock.now) == (1, 0.0)
@@ -573,15 +602,18 @@ class TestGithubRepositoryRevisionSource:
             calls["n"] += 1
             return httpx.Response(429, headers={"Retry-After": "not-a-number"})
 
-        source = GithubRepositoryRevisionSource(
-            transport=httpx.MockTransport(handler),
-            sleep=clock.sleep,
-            jitter=lambda low, high: high,
-            monotonic=clock.monotonic,
-        )
+        source = _clocked_source(handler, clock)
 
         assert _fetch(source) is None
         assert (calls["n"], clock.now) == (3, 3.0)
+
+    def test_no_request_is_made_once_the_budget_is_spent(self) -> None:
+        def handler(request: httpx.Request) -> httpx.Response:
+            raise AssertionError("no request may be sent with an exhausted budget")
+
+        source = _clocked_source(handler, _Clock(), total_timeout_seconds=0.0)
+
+        assert _fetch(source) is None
 
     def test_total_budget_bounds_the_whole_lookup_across_retries(self) -> None:
         clock = _Clock()
@@ -592,14 +624,7 @@ class TestGithubRepositoryRevisionSource:
             clock.now += 10.0  # each request itself takes 10 s
             return httpx.Response(503)
 
-        source = GithubRepositoryRevisionSource(
-            transport=httpx.MockTransport(handler),
-            total_timeout_seconds=15.0,
-            max_attempts=5,
-            sleep=clock.sleep,
-            jitter=lambda low, high: high,
-            monotonic=clock.monotonic,
-        )
+        source = _clocked_source(handler, clock, total_timeout_seconds=15.0, max_attempts=5)
 
         assert _fetch(source) is None
         assert calls["n"] == 2
@@ -645,7 +670,7 @@ def _loader(
     *,
     uri: str = "github://o/r?ref=main",
     snapshot_cache_store: BaseStore | None = None,
-    token_provider: StaticTokenProvider | None = None,
+    token_provider: GitHubTokenProvider | None = None,
     downloader: MagicMock | None = None,
 ) -> MarketplaceDirectoryLoader:
     return MarketplaceDirectoryLoader(
@@ -697,7 +722,7 @@ class TestMarketplaceLoaderStamping:
                 minted_on.append(threading.current_thread().name)
                 return "synthetic-token"
 
-        loader = _loader(cache, source, token_provider=cast(Any, _Provider()))
+        loader = _loader(cache, source, token_provider=_Provider())
         loader.list_skill_summaries(allowed_skills=set())
 
         assert source.last_token == "synthetic-token"

@@ -141,12 +141,14 @@ class HistoryTrackingPluginSkillStore:
         await self._history.write_skill_history(record=record)
         return doc
 
-    async def set_skill_tree_sha(self, *, author: str, plugin_name: str, skill_name: str, tree_sha: str) -> bool:
+    async def set_skill_tree_sha(
+        self, *, author: str, plugin_name: str, skill_name: str, tree_sha: str, digest: str
+    ) -> bool:
         """Forward the stamp to the wrapped store when it can store one. It is derived metadata, so no history entry."""
         inner = self._inner
         if isinstance(inner, TreeShaSkillWriter):
             return await inner.set_skill_tree_sha(
-                author=author, plugin_name=plugin_name, skill_name=skill_name, tree_sha=tree_sha
+                author=author, plugin_name=plugin_name, skill_name=skill_name, tree_sha=tree_sha, digest=digest
             )
         logger.info("Wrapped store cannot store a tree SHA; skill %s/%s is left without one", plugin_name, skill_name)
         return False

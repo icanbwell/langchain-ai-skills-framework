@@ -108,11 +108,13 @@ class TreeShaSkillWriter(Protocol):
     never records a tree SHA.
     """
 
-    async def set_skill_tree_sha(self, *, author: str, plugin_name: str, skill_name: str, tree_sha: str) -> bool:
-        """Record ``tree_sha`` for the skill's currently stored SKILL.md.
+    async def set_skill_tree_sha(
+        self, *, author: str, plugin_name: str, skill_name: str, tree_sha: str, digest: str
+    ) -> bool:
+        """Record ``tree_sha`` for the stored SKILL.md whose digest is ``digest`` (the one the caller just saved).
 
         Call it after the skill's content, resources and scripts are all written: every write to them clears the
-        stamp. Returns ``False`` (nothing stored) when the skill is missing or its SKILL.md changed meanwhile.
+        stamp. Returns ``False`` (nothing stored) when the skill is missing or its SKILL.md is no longer that version.
         """
         ...
 

@@ -111,7 +111,7 @@ class SkillSync:
         """
         details = self._shared.get_skill_details(skill_name=skill_name, plugin_name=plugin_name)
         folder = derive_folder_from_source_path(source_path=details.source_path)
-        await self._store.save_skill(
+        saved = await self._store.save_skill(
             author=SYSTEM_USER_ID,
             plugin_name=plugin_name,
             skill_name=skill_name,
@@ -119,6 +119,7 @@ class SkillSync:
             modified_by=SYSTEM_USER_ID,
             folder=folder,
         )
+        resources_before, scripts_before = result.resources_added, result.scripts_added
         await self._store.set_skill_state(
             author=SYSTEM_USER_ID, plugin_name=plugin_name, skill_name=skill_name, state="published"
         )
@@ -212,11 +213,17 @@ class SkillSync:
                 )
                 result.errors += 1
 
-        if listings_complete:
+        # Every listed file must have been written by this sync: a failed save of an already stored file keeps its
+        # name but leaves old content, which the name comparison in _stamp_tree_sha cannot see.
+        all_files_written = result.resources_added - resources_before == len(
+            resource_names
+        ) and result.scripts_added - scripts_before == len(script_names)
+        if listings_complete and all_files_written and saved.digest is not None:
             await self._stamp_tree_sha(
                 plugin_name=plugin_name,
                 skill_name=skill_name,
                 tree_sha=details.summary.tree_sha,
+                digest=saved.digest,
                 resource_names=resource_names,
                 script_names=script_names,
             )
@@ -227,6 +234,7 @@ class SkillSync:
         plugin_name: str,
         skill_name: str,
         tree_sha: str | None,
+        digest: str,
         resource_names: Sequence[str],
         script_names: Sequence[str],
     ) -> None:
@@ -253,7 +261,7 @@ class SkillSync:
                 )
                 return
             await store.set_skill_tree_sha(
-                author=SYSTEM_USER_ID, plugin_name=plugin_name, skill_name=skill_name, tree_sha=tree_sha
+                author=SYSTEM_USER_ID, plugin_name=plugin_name, skill_name=skill_name, tree_sha=tree_sha, digest=digest
             )
         except Exception:
             logger.warning("SkillSync: could not record the tree SHA of skill '%s'.", skill_name, exc_info=True)

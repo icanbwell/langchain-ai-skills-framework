@@ -490,6 +490,13 @@ class MongoPluginSkillLoader:
             and stale_modified > sibling_modified
         )
         if stale_wins:
+            if collection.name in (self._resources_collection.name, self._scripts_collection.name):
+                # The replacement changes a resource or script, so the skill's stamp no longer describes it.
+                await self._clear_tree_sha(
+                    author=str(stale.get("author")),
+                    plugin_name=str(stale.get("plugin_name")),
+                    normalized_skill=str(stale.get("skill_name")),
+                )
             replacement = {k: v for k, v in stale.items() if k != "_id"}
             replacement.update(fields)
             replacement[sv] = self._schema_version
@@ -612,18 +619,18 @@ class MongoPluginSkillLoader:
         return MongoPluginSkillDocument.from_mongo_dict(raw)
 
     @_repairs_first
-    async def set_skill_tree_sha(self, *, author: str, plugin_name: str, skill_name: str, tree_sha: str) -> bool:
-        """Record ``tree_sha`` for the stored SKILL.md; ``False`` if the skill is missing or SKILL.md changed meanwhile."""
+    async def set_skill_tree_sha(
+        self, *, author: str, plugin_name: str, skill_name: str, tree_sha: str, digest: str
+    ) -> bool:
+        """Record ``tree_sha`` for the stored SKILL.md with ``digest``; ``False`` if it is missing or has changed."""
         self._validate_author(author)
         normalized_name = self._normalize(skill_name)
-        identity: dict[str, object] = {"author": author, "plugin_name": plugin_name, "skill_name": normalized_name}
-        existing = await self._skills_collection.find_one(self._version_filter(identity), {"digest": 1})
-        digest = existing.get("digest") if existing else None
-        if not isinstance(digest, str):
-            return False
-        # Compare-and-set on the digest: a SKILL.md write that lands between the read and this update is not stamped.
+        # Compare-and-set on the caller's digest: a SKILL.md written since (by another pod or on another revision)
+        # is not stamped with this caller's SHA.
         result = await self._skills_collection.update_one(
-            self._version_filter({**identity, "digest": digest}),
+            self._version_filter(
+                {"author": author, "plugin_name": plugin_name, "skill_name": normalized_name, "digest": digest}
+            ),
             {"$set": {"tree_sha": tree_sha, "tree_sha_digest": digest}},
         )
         return result.matched_count > 0

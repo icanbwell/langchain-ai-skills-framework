@@ -623,7 +623,13 @@ class _TreeShaInner:
         return self._stamps
 
 
-_STAMP_ARGS = {"author": "system", "plugin_name": "my-plugin", "skill_name": "my-skill", "tree_sha": "e" * 40}
+_STAMP_ARGS = {
+    "author": "system",
+    "plugin_name": "my-plugin",
+    "skill_name": "my-skill",
+    "tree_sha": "e" * 40,
+    "digest": "sha256:abc",
+}
 
 
 @pytest.mark.parametrize("inner_result", [True, False], ids=["stamped", "inner-store-declined"])

@@ -92,7 +92,12 @@ class GithubTarballClient:
             if response.is_error:
                 # Read the (small) error body so callers can see GitHub's message and headers afterwards.
                 response.read()
-                response.raise_for_status()
+                raise httpx.HTTPStatusError(
+                    # The redirect target carries a short-lived ``token`` query parameter; keep it out of messages.
+                    f"HTTP {response.status_code} from {response.url.copy_with(query=None, fragment=None)}",
+                    request=response.request,
+                    response=response,
+                )
             with destination.open("wb") as archive:
                 for chunk in response.iter_bytes(chunk_size=_CHUNK_SIZE_BYTES):
                     written += len(chunk)

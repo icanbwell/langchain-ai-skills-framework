@@ -1,5 +1,6 @@
 import json
 import logging
+import os
 import posixpath
 import shutil
 import tarfile
@@ -209,12 +210,8 @@ class GithubDirectoryDownloader:
         files into a staging directory, then swaps it into place. If the download fails, the existing *target_dir*
         is left untouched so callers can fall back to stale-but-valid cached data.
         """
-        staging_dir = target_dir.with_name(target_dir.name + ".staging")
-        old_dir = target_dir.with_name(target_dir.name + ".old")
-
-        if staging_dir.exists():
-            shutil.rmtree(staging_dir)
-        staging_dir.mkdir(parents=True, exist_ok=True)
+        # Unique per call, so concurrent downloads (threads or pods sharing a volume) never delete each other's work.
+        staging_dir = Path(tempfile.mkdtemp(dir=target_dir.parent, prefix=target_dir.name + ".staging."))
 
         try:
             with tempfile.TemporaryDirectory(dir=staging_dir.parent, prefix=target_dir.name + ".archive.") as scratch:
@@ -251,13 +248,22 @@ class GithubDirectoryDownloader:
                 f"{exc_type}{status_code}: {exc_detail}"
             ) from exc
 
-        # Atomic swap: staging → target, target → old
-        if old_dir.exists():
-            shutil.rmtree(old_dir)
-        if target_dir.exists():
-            shutil.move(str(target_dir), str(old_dir))
-        shutil.move(str(staging_dir), str(target_dir))
-        if old_dir.exists():
+        # Atomic swap: target → unique old name, staging → target. ``os.rename`` onto an existing directory fails, so a
+        # concurrent swap that won the race never receives this staging directory nested inside it.
+        old_dir = Path(tempfile.mkdtemp(dir=target_dir.parent, prefix=target_dir.name + ".old."))
+        try:
+            try:
+                os.rename(target_dir, old_dir / "previous")
+            except FileNotFoundError:
+                pass  # no previous cache, or a concurrent swap already moved it
+            try:
+                os.rename(staging_dir, target_dir)
+            except OSError:
+                if not target_dir.is_dir():
+                    raise
+                logger.debug("Another download swapped %s first; keeping its result", target_dir.name)
+                shutil.rmtree(staging_dir, ignore_errors=True)
+        finally:
             shutil.rmtree(old_dir, ignore_errors=True)
 
     def _extract_selected_files(

@@ -434,3 +434,70 @@ def _cache_dir_for(*, cache_dir: Path, source_uri: str) -> Path:
     key = f"{location.owner}/{location.repository}:{location.branch or 'HEAD'}:{location.path.strip('/')}:inc=:exc="
     name = f"{location.owner}-{location.repository}-{sha256(key.encode('utf-8')).hexdigest()[:12]}"
     return cache_dir.resolve() / name
+
+
+def test_error_after_redirect_does_not_expose_the_codeload_token(tmp_path: Path) -> None:
+    """The redirect target carries a short-lived ``token`` query parameter; it must not reach messages or logs."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "api.github.com":
+            return httpx.Response(
+                302, headers={"Location": "https://codeload.github.com/x/y/legacy.tar.gz/main?token=ABC123"}
+            )
+        return httpx.Response(404, content=b"", request=request)
+
+    downloader = GithubDirectoryDownloader(tarball_client=GithubTarballClient(transport=httpx.MockTransport(handler)))
+    downloader._RETRY_BASE_DELAY = 0.0
+
+    with pytest.raises(ValueError) as raised:
+        downloader.download(
+            cache_path=tmp_path / "cache", source_uri="github://my-org/private-repo?ref=main", github_token="t"
+        )
+
+    chain: list[BaseException] = []
+    current: BaseException | None = raised.value
+    while current is not None:
+        chain.append(current)
+        current = current.__cause__
+    assert all("ABC123" not in str(exc) for exc in chain)
+    assert isinstance(chain[-1], httpx.HTTPStatusError)
+    assert chain[-1].response.status_code == 404
+
+
+def test_concurrent_downloads_of_the_same_cache_entry_leave_one_clean_directory(tmp_path: Path) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    fake = _FakeGithub(body=_tarball(files=_REPOSITORY_FILES))
+    cache_dir = tmp_path / "cache"
+    kwargs = {
+        "cache_path": cache_dir,
+        "source_uri": "github://my-org/private-repo/configs?ref=main",
+        "github_token": None,
+    }
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        results = [f.result() for f in [pool.submit(fake.downloader().download, **kwargs) for _ in range(6)]]  # type: ignore[arg-type]
+
+    target = results[0]
+    assert set(results) == {target}
+    assert _files_under(target) == {"configs/one.json": "1", "configs/nested/two.json": "2"}
+    assert sorted(path.name for path in cache_dir.iterdir() if path.name.endswith(".ts")) == [target.name + ".ts"]
+    assert [path.name for path in cache_dir.iterdir() if path.is_dir()] == [target.name]
+
+
+def test_download_replaces_an_existing_cache_directory(tmp_path: Path) -> None:
+    cache_dir = tmp_path / "cache"
+    kwargs = {
+        "cache_path": cache_dir,
+        "source_uri": "github://my-org/private-repo/configs?ref=main",
+        "github_token": None,
+    }
+    target_dir = _cache_dir_for(cache_dir=cache_dir, source_uri=str(kwargs["source_uri"]))
+    target_dir.mkdir(parents=True)
+    (target_dir / "stale.txt").write_text("old")
+
+    result = _FakeGithub(body=_tarball(files=_REPOSITORY_FILES)).downloader().download(**kwargs)  # type: ignore[arg-type]
+
+    assert "stale.txt" not in _files_under(result)
+    assert (result / "configs" / "one.json").read_text() == "1"
+    assert [path.name for path in cache_dir.iterdir() if path.is_dir()] == [target_dir.name]

@@ -41,8 +41,8 @@ class GithubRepositoryRevisionSource:
     Worst case is bounded by ``total_timeout_seconds`` across both calls and every retry, because the lookup runs
     synchronously while a snapshot is built. ``timeout_seconds`` caps each single request within that budget.
 
-    This is a separate GitHub access path from ``GithubDirectoryDownloader`` (fsspec) on purpose: fsspec returns file
-    contents, not git object ids, and cannot read the recursive tree this adapter needs. The retry policy also
+    This is a separate GitHub access path from ``GithubDirectoryDownloader`` (tarball) on purpose: an archive carries
+    file contents, not git object ids, and cannot give the recursive tree this adapter needs. The retry policy also
     differs: this one honours ``Retry-After`` and is bounded by an overall deadline, because a failed lookup only
     costs the tree SHAs (they become unknown), never the snapshot.
     """

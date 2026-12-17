@@ -1,170 +1,395 @@
 from __future__ import annotations
 
-from collections.abc import Sequence
+import io
+import json
+import tarfile
+from collections.abc import Mapping
+from hashlib import sha256
 from pathlib import Path
-from types import SimpleNamespace
 
+import httpx
 import pytest
 
 from langchain_ai_skills_framework.loaders.github_directory_downloader import (
     GithubDirectoryDownloader,
     GitLocation,
 )
+from langchain_ai_skills_framework.loaders.github_tarball_client import GithubTarballClient
+
+_ROOT = "my-org-private-repo-0123abc"
+
+_REPOSITORY_FILES: dict[str, str] = {
+    ".claude-plugin/marketplace.json": json.dumps({"metadata": {"pluginRoot": "./plugins"}}),
+    ".github/workflows/ci.yml": "ci",
+    "README.md": "readme",
+    "plugins/alpha/skills/a/SKILL.md": "alpha skill",
+    "plugins/alpha/.mcp.json": "{}",
+    "plugins/beta/skills/b/SKILL.md": "beta skill",
+    "plugins/notes.txt": "loose file in plugin root",
+    "configs/one.json": "1",
+    "configs/nested/two.json": "2",
+}
 
 
-def test_download_uses_expected_storage_options_and_cache_directory(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
-    monkeypatch.chdir(tmp_path)
+def _tarball(
+    *,
+    files: Mapping[str, str],
+    symlinks: Mapping[str, str] | None = None,
+    raw_names: Mapping[str, str] | None = None,
+) -> bytes:
+    """A GitHub-shaped tarball: every entry sits under one ``<owner>-<repo>-<sha>`` directory."""
+    buffer = io.BytesIO()
+    with tarfile.open(fileobj=buffer, mode="w:gz") as archive:
+        root = tarfile.TarInfo(_ROOT)
+        root.type = tarfile.DIRTYPE
+        archive.addfile(root)
+        for name, content in files.items():
+            data = content.encode("utf-8")
+            info = tarfile.TarInfo(f"{_ROOT}/{name}")
+            info.size = len(data)
+            archive.addfile(info, io.BytesIO(data))
+        for name, target in (symlinks or {}).items():
+            link = tarfile.TarInfo(f"{_ROOT}/{name}")
+            link.type = tarfile.SYMTYPE
+            link.linkname = target
+            archive.addfile(link)
+        for name, content in (raw_names or {}).items():
+            data = content.encode("utf-8")
+            info = tarfile.TarInfo(name)
+            info.size = len(data)
+            archive.addfile(info, io.BytesIO(data))
+    return buffer.getvalue()
 
-    captured_storage_options: dict[str, object] = {}
-    get_calls: list[tuple[str, str, bool]] = []
 
-    class _FakeGithubFilesystem:
-        def get(self, remote_path: str, local_path: str, recursive: bool = False) -> None:
-            get_calls.append((remote_path, local_path, recursive))
+class _FakeGithub:
+    """Serves one tarball for the tarball endpoint and records every request."""
 
-        def ls(self, path: str, detail: bool = False) -> Sequence[str]:
-            del path, detail
-            return ()
+    def __init__(self, *, body: bytes, status: int = 200, headers: Mapping[str, str] | None = None) -> None:
+        self.requests: list[httpx.Request] = []
+        self._responses: list[tuple[int, bytes, Mapping[str, str]]] = [(status, body, headers or {})]
 
-    def _fake_filesystem(protocol: str, **storage_options: object) -> _FakeGithubFilesystem:
-        assert protocol == "github"
-        captured_storage_options.update(storage_options)
-        return _FakeGithubFilesystem()
+    def queue(self, *, body: bytes, status: int = 200, headers: Mapping[str, str] | None = None) -> None:
+        self._responses.append((status, body, headers or {}))
 
-    monkeypatch.setattr(
-        "langchain_ai_skills_framework.loaders.github_directory_downloader.fsspec",
-        SimpleNamespace(filesystem=_fake_filesystem),
-    )
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        self.requests.append(request)
+        index = min(len(self.requests) - 1, len(self._responses) - 1)
+        status, body, headers = self._responses[index]
+        return httpx.Response(status, content=body, headers=dict(headers), request=request)
 
-    downloader = GithubDirectoryDownloader()
-    downloaded_path = downloader.download(
+    def downloader(self, **client_kwargs: object) -> GithubDirectoryDownloader:
+        downloader = GithubDirectoryDownloader(
+            tarball_client=GithubTarballClient(transport=httpx.MockTransport(self), **client_kwargs)  # type: ignore[arg-type]
+        )
+        downloader._RETRY_BASE_DELAY = 0.0  # no wait in tests
+        return downloader
+
+
+def _files_under(root: Path) -> dict[str, str]:
+    return {str(path.relative_to(root)): path.read_text() for path in sorted(root.rglob("*")) if path.is_file()}
+
+
+def test_download_makes_one_tarball_request_with_bearer_token(tmp_path: Path) -> None:
+    fake = _FakeGithub(body=_tarball(files=_REPOSITORY_FILES))
+
+    downloaded_path = fake.downloader().download(
         cache_path=tmp_path / "cache",
         source_uri="github://my-org/private-repo/configs?ref=main",
         github_token="token-value",
     )
 
-    assert captured_storage_options == {
-        "org": "my-org",
-        "repo": "private-repo",
-        "sha": "main",
-        "username": "x-access-token",
-        "token": "token-value",
-        "skip_instance_cache": True,
-    }
-    assert len(get_calls) == 1
-    assert get_calls[0][0] == "configs"
-    assert get_calls[0][2] is True
+    assert [request.url.path for request in fake.requests] == ["/repos/my-org/private-repo/tarball/main"]
+    assert fake.requests[0].headers["Authorization"] == "Bearer token-value"
     assert downloaded_path.name.startswith("my-org-private-repo-")
     assert downloaded_path.parent == (tmp_path / "cache").resolve()
 
 
-def test_download_raises_value_error_when_fsspec_fails(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
+@pytest.mark.parametrize(
+    ("source_uri", "token", "expected_path", "expects_auth"),
+    [
+        ("github://my-org/private-repo/configs?ref=main", None, "/repos/my-org/private-repo/tarball/main", False),
+        ("github://my-org/private-repo/configs", None, "/repos/my-org/private-repo/tarball", False),
+        (
+            "github://my-org/private-repo/configs?ref=release/1.2",
+            "t",
+            "/repos/my-org/private-repo/tarball/release/1.2",
+            True,
+        ),
+    ],
+)
+def test_download_request_shape(
+    tmp_path: Path, source_uri: str, token: str | None, expected_path: str, expects_auth: bool
 ) -> None:
-    monkeypatch.chdir(tmp_path)
+    fake = _FakeGithub(body=_tarball(files=_REPOSITORY_FILES))
 
-    def _raise_filesystem(protocol: str, **storage_options: object) -> object:
-        del protocol, storage_options
-        raise RuntimeError("network error")
+    fake.downloader().download(cache_path=tmp_path / "cache", source_uri=source_uri, github_token=token)
 
-    monkeypatch.setattr(
-        "langchain_ai_skills_framework.loaders.github_directory_downloader.fsspec",
-        SimpleNamespace(filesystem=_raise_filesystem),
+    assert fake.requests[0].url.path == expected_path
+    assert ("Authorization" in fake.requests[0].headers) is expects_auth
+
+
+@pytest.mark.parametrize(
+    ("source_uri", "kwargs", "expected_files"),
+    [
+        # Repository root: everything except top-level .git and .github.
+        (
+            "github://my-org/private-repo?ref=main",
+            {},
+            sorted(set(_REPOSITORY_FILES) - {".github/workflows/ci.yml"}),
+        ),
+        # source_path without filters keeps the last path component.
+        (
+            "github://my-org/private-repo/configs?ref=main",
+            {},
+            ["configs/nested/two.json", "configs/one.json"],
+        ),
+        # source_path with filters lands the matching items directly at the top level.
+        (
+            "github://my-org/private-repo/plugins?ref=main",
+            {"include_directories": {"ALPHA"}},
+            ["alpha/skills/a/SKILL.md", "alpha/.mcp.json"],
+        ),
+        (
+            "github://my-org/private-repo/plugins?ref=main",
+            {"exclude_directories": {"alpha", "notes.txt"}},
+            ["beta/skills/b/SKILL.md"],
+        ),
+        # A source_path that names one file keeps the file name.
+        ("github://my-org/private-repo/README.md?ref=main", {}, ["README.md"]),
+    ],
+)
+def test_download_layout_matches_per_file_download(
+    tmp_path: Path, source_uri: str, kwargs: dict[str, object], expected_files: list[str]
+) -> None:
+    fake = _FakeGithub(body=_tarball(files=_REPOSITORY_FILES))
+
+    result = fake.downloader().download(
+        cache_path=tmp_path / "cache",
+        source_uri=source_uri,
+        github_token=None,
+        **kwargs,  # type: ignore[arg-type]
     )
 
-    downloader = GithubDirectoryDownloader()
-    downloader._RETRY_BASE_DELAY = 0.0  # no wait in tests
-    with pytest.raises(ValueError, match="Download failed after"):
-        downloader.download(
+    assert set(_files_under(result)) == set(expected_files)
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "expected_plugins"),
+    [
+        ({"include_directories": {"alpha"}}, {"alpha"}),
+        ({"exclude_directories": {"alpha"}}, {"beta"}),
+        ({"include_directories": {"alpha", "beta"}, "exclude_directories": {"beta"}}, {"alpha"}),
+    ],
+)
+def test_download_filters_plugin_directories_below_plugin_root(
+    tmp_path: Path, kwargs: dict[str, object], expected_plugins: set[str]
+) -> None:
+    fake = _FakeGithub(body=_tarball(files=_REPOSITORY_FILES))
+
+    result = fake.downloader().download(
+        cache_path=tmp_path / "cache",
+        source_uri="github://my-org/private-repo?ref=main",
+        github_token=None,
+        **kwargs,  # type: ignore[arg-type]
+    )
+
+    files = _files_under(result)
+    plugins = {Path(name).parts[1] for name in files if name.startswith("plugins/") and len(Path(name).parts) > 2}
+    assert plugins == expected_plugins
+    # Outside the plugin root nothing is filtered, and the manifest is kept.
+    assert "README.md" in files
+    assert "configs/one.json" in files
+    assert ".claude-plugin/marketplace.json" in files
+    assert ".github/workflows/ci.yml" not in files
+
+
+def test_download_fetches_full_repository_when_manifest_is_missing_and_filters_are_set(tmp_path: Path) -> None:
+    files = {name: content for name, content in _REPOSITORY_FILES.items() if "marketplace.json" not in name}
+    fake = _FakeGithub(body=_tarball(files=files))
+
+    result = fake.downloader().download(
+        cache_path=tmp_path / "cache",
+        source_uri="github://my-org/private-repo?ref=main",
+        github_token=None,
+        exclude_directories={"alpha"},
+    )
+
+    assert "plugins/alpha/skills/a/SKILL.md" in _files_under(result)
+
+
+def test_download_writes_a_symlink_as_the_content_of_its_target(tmp_path: Path) -> None:
+    fake = _FakeGithub(
+        body=_tarball(
+            files={"AGENTS.md": "agent rules", "docs/guide.md": "guide"},
+            symlinks={"CLAUDE.md": "AGENTS.md", "docs/link.md": "guide.md", "escape.md": "../outside"},
+        )
+    )
+
+    result = fake.downloader().download(
+        cache_path=tmp_path / "cache", source_uri="github://my-org/private-repo?ref=main", github_token=None
+    )
+
+    files = _files_under(result)
+    assert files["CLAUDE.md"] == "agent rules"
+    assert files["docs/link.md"] == "guide"
+    assert "escape.md" not in files
+    assert not any(path.is_symlink() for path in result.rglob("*"))
+
+
+def test_download_skips_entries_that_leave_the_repository(tmp_path: Path) -> None:
+    fake = _FakeGithub(
+        body=_tarball(files={"ok.txt": "ok"}, raw_names={f"{_ROOT}/../evil.txt": "evil", "/abs/evil.txt": "evil"})
+    )
+
+    result = fake.downloader().download(
+        cache_path=tmp_path / "cache", source_uri="github://my-org/private-repo?ref=main", github_token=None
+    )
+
+    assert _files_under(result) == {"ok.txt": "ok"}
+    assert not (tmp_path / "evil.txt").exists()
+    assert not (tmp_path / "cache" / "evil.txt").exists()
+
+
+def test_download_raises_when_source_path_is_not_in_the_repository(tmp_path: Path) -> None:
+    fake = _FakeGithub(body=_tarball(files=_REPOSITORY_FILES))
+
+    with pytest.raises(ValueError, match="was not found in the repository"):
+        fake.downloader().download(
             cache_path=tmp_path / "cache",
-            source_uri="github://my-org/private-repo/configs",
+            source_uri="github://my-org/private-repo/missing?ref=main",
             github_token=None,
         )
 
+    assert len(fake.requests) == 1  # a missing path does not appear on retry
 
-def test_download_omits_auth_fields_when_github_token_missing(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
-    monkeypatch.chdir(tmp_path)
 
-    captured_storage_options: dict[str, object] = {}
+def test_download_raises_value_error_when_request_fails(tmp_path: Path) -> None:
+    fake = _FakeGithub(body=b"", status=500)
 
-    class _FakeGithubFilesystem:
-        def get(self, remote_path: str, local_path: str, recursive: bool = False) -> None:
-            del remote_path, local_path, recursive
+    with pytest.raises(ValueError, match="Download failed after"):
+        fake.downloader().download(
+            cache_path=tmp_path / "cache", source_uri="github://my-org/private-repo/configs", github_token=None
+        )
 
-        def ls(self, path: str, detail: bool = False) -> Sequence[str]:
-            del path, detail
-            return ()
+    assert len(fake.requests) == GithubDirectoryDownloader._MAX_RETRIES
 
-    def _fake_filesystem(protocol: str, **storage_options: object) -> _FakeGithubFilesystem:
-        assert protocol == "github"
-        captured_storage_options.update(storage_options)
-        return _FakeGithubFilesystem()
 
-    monkeypatch.setattr(
-        "langchain_ai_skills_framework.loaders.github_directory_downloader.fsspec",
-        SimpleNamespace(filesystem=_fake_filesystem),
+def test_rate_limit_refusal_keeps_the_response_with_its_headers_on_the_exception_chain(tmp_path: Path) -> None:
+    """baileyai-skills-service reads the status and rate-limit headers from the end of the chain (BAI-2378)."""
+    fake = _FakeGithub(
+        body=json.dumps({"message": "API rate limit exceeded"}).encode(),
+        status=403,
+        headers={"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": "1790000000"},
     )
 
-    downloader = GithubDirectoryDownloader()
-    downloader.download(
-        cache_path=tmp_path / "cache",
+    with pytest.raises(ValueError) as raised:
+        fake.downloader().download(
+            cache_path=tmp_path / "cache", source_uri="github://my-org/private-repo?ref=main", github_token="t"
+        )
+
+    chain: list[BaseException] = []
+    current: BaseException | None = raised.value
+    while current is not None:
+        chain.append(current)
+        current = current.__cause__
+    response = next(exc.response for exc in chain if isinstance(exc, httpx.HTTPStatusError))  # type: ignore[attr-defined]
+    assert response.status_code == 403
+    assert response.headers["X-RateLimit-Remaining"] == "0"
+    assert response.json()["message"] == "API rate limit exceeded"
+    assert "[HTTP 403]" in str(chain[-2]) or "[HTTP 403]" in str(chain[0])
+
+
+def test_download_never_logs_or_raises_the_token(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    fake = _FakeGithub(body=b"", status=403)
+
+    with caplog.at_level("DEBUG"), pytest.raises(ValueError) as raised:
+        fake.downloader().download(
+            cache_path=tmp_path / "cache", source_uri="github://my-org/private-repo?ref=main", github_token="s3cret"
+        )
+
+    assert "s3cret" not in str(raised.value)
+    assert "s3cret" not in caplog.text
+
+
+def test_download_preserves_existing_cache_on_failure(tmp_path: Path) -> None:
+    """When a download fails, the previous cached directory must survive."""
+    cache_dir = tmp_path / "cache"
+    target_dir = _cache_dir_for(cache_dir=cache_dir, source_uri="github://my-org/private-repo/configs?ref=main")
+    target_dir.mkdir(parents=True)
+    (target_dir / "old_file.txt").write_text("precious data")
+    fake = _FakeGithub(body=b"", status=503)
+
+    result = fake.downloader().download(
+        cache_path=cache_dir, source_uri="github://my-org/private-repo/configs?ref=main", github_token=None
+    )
+
+    assert result == target_dir.resolve()
+    assert (target_dir / "old_file.txt").read_text() == "precious data"
+
+
+def test_download_retries_on_transient_failure(tmp_path: Path) -> None:
+    fake = _FakeGithub(body=b"", status=502)
+    fake.queue(body=b"", status=502)
+    fake.queue(body=_tarball(files={"configs/data.json": "{}"}))
+
+    result = fake.downloader().download(
+        cache_path=tmp_path / "cache", source_uri="github://my-org/private-repo/configs?ref=main", github_token=None
+    )
+
+    assert (result / "configs" / "data.json").read_text() == "{}"
+    assert len(fake.requests) == 3
+
+
+def test_download_skips_when_disk_cache_is_fresh(tmp_path: Path) -> None:
+    """When another worker already refreshed the cache, no request is made."""
+    cache_dir = tmp_path / "cache"
+    target_dir = _cache_dir_for(cache_dir=cache_dir, source_uri="github://my-org/private-repo/configs?ref=main")
+    target_dir.mkdir(parents=True)
+    (target_dir / "cached_file.txt").write_text("already here")
+    downloader = _FakeGithub(body=b"").downloader()
+    downloader._mark_cache_fresh(target_dir)
+
+    result = downloader.download(
+        cache_path=cache_dir,
         source_uri="github://my-org/private-repo/configs?ref=main",
         github_token=None,
+        cache_ttl_seconds=300,
     )
 
-    assert captured_storage_options == {
-        "org": "my-org",
-        "repo": "private-repo",
-        "sha": "main",
-        "skip_instance_cache": True,
-    }
+    assert (result / "cached_file.txt").read_text() == "already here"
 
 
-def test_download_skips_fsspec_instance_cache_for_unpinned_ref(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
-    """Regression test: an unpinned ref must not reuse a stale cached
-    GithubFileSystem/DirCache across calls, or new commits on the default
-    branch would never be picked up until the process restarts."""
-    monkeypatch.chdir(tmp_path)
+def test_download_refuses_an_archive_larger_than_the_cap(tmp_path: Path) -> None:
+    fake = _FakeGithub(body=_tarball(files={"big.bin": "x" * 5000}))
 
-    captured_storage_options: dict[str, object] = {}
+    with pytest.raises(ValueError, match="larger than 100 bytes"):
+        fake.downloader(max_archive_bytes=100).download(
+            cache_path=tmp_path / "cache", source_uri="github://my-org/private-repo?ref=main", github_token=None
+        )
 
-    class _FakeGithubFilesystem:
-        def get(self, remote_path: str, local_path: str, recursive: bool = False) -> None:
-            del remote_path, local_path, recursive
+    assert len(fake.requests) == 1  # a retry cannot make the archive smaller
+    assert not list((tmp_path / "cache").glob("*.staging"))
 
-        def ls(self, path: str, detail: bool = False) -> Sequence[str]:
-            del path, detail
-            return ()
 
-    def _fake_filesystem(protocol: str, **storage_options: object) -> _FakeGithubFilesystem:
-        assert protocol == "github"
-        captured_storage_options.update(storage_options)
-        return _FakeGithubFilesystem()
+def test_download_refuses_content_larger_than_the_extraction_cap(tmp_path: Path) -> None:
+    fake = _FakeGithub(body=_tarball(files={"big.bin": "x" * 5000}))
+    downloader = fake.downloader()
+    downloader._MAX_EXTRACTED_BYTES = 1000
 
-    monkeypatch.setattr(
-        "langchain_ai_skills_framework.loaders.github_directory_downloader.fsspec",
-        SimpleNamespace(filesystem=_fake_filesystem),
-    )
+    with pytest.raises(ValueError, match="larger than the allowed size"):
+        downloader.download(
+            cache_path=tmp_path / "cache", source_uri="github://my-org/private-repo?ref=main", github_token=None
+        )
 
-    downloader = GithubDirectoryDownloader()
-    downloader.download(
-        cache_path=tmp_path / "cache",
-        source_uri="github://my-org/private-repo/configs",
-        github_token=None,
-    )
+    assert not list((tmp_path / "cache").glob("*.staging"))
 
-    assert "sha" not in captured_storage_options
-    assert captured_storage_options["skip_instance_cache"] is True
+
+@pytest.mark.parametrize("ref", ["../other", "a/../b", "a//b", "."])
+def test_tarball_client_rejects_refs_with_dot_or_empty_segments(tmp_path: Path, ref: str) -> None:
+    client = GithubTarballClient(transport=httpx.MockTransport(_FakeGithub(body=b"")))
+
+    with pytest.raises(ValueError, match="Invalid ref"):
+        client.download(owner="o", repository="r", ref=ref, github_token="t", destination=tmp_path / "a.tgz")
 
 
 @pytest.mark.parametrize(
@@ -192,131 +417,6 @@ def test_parse_github_uri_validates(
         GithubDirectoryDownloader.parse_github_uri(source_uri)
 
 
-def test_download_preserves_existing_cache_on_failure(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
-    """When a download fails, the previous cached directory must survive."""
-    monkeypatch.chdir(tmp_path)
-    cache_dir = tmp_path / "cache"
-
-    # Pre-populate the cache with known content.
-    downloader = GithubDirectoryDownloader()
-    git_loc = downloader.parse_github_uri("github://my-org/private-repo/configs?ref=main")
-    # Compute the target dir the same way download() does.
-    from hashlib import sha256
-
-    key = f"{git_loc.owner}/{git_loc.repository}:main:configs:inc=:exc="
-    cache_dir_name = f"{git_loc.owner}-{git_loc.repository}-{sha256(key.encode('utf-8')).hexdigest()[:12]}"
-    target_dir = cache_dir / cache_dir_name
-    target_dir.mkdir(parents=True)
-    (target_dir / "old_file.txt").write_text("precious data")
-
-    # Now make fsspec fail.
-    def _raise_filesystem(protocol: str, **storage_options: object) -> object:
-        del protocol, storage_options
-        raise RuntimeError("GitHub is down")
-
-    monkeypatch.setattr(
-        "langchain_ai_skills_framework.loaders.github_directory_downloader.fsspec",
-        SimpleNamespace(filesystem=_raise_filesystem),
-    )
-
-    downloader._RETRY_BASE_DELAY = 0.0
-    # Download fails but stale cache is served instead of raising.
-    result = downloader.download(
-        cache_path=cache_dir,
-        source_uri="github://my-org/private-repo/configs?ref=main",
-        github_token=None,
-    )
-
-    # The old data must still be there and the stale path returned.
-    assert result == target_dir.resolve()
-    assert target_dir.is_dir()
-    assert (target_dir / "old_file.txt").read_text() == "precious data"
-
-
-def test_download_retries_on_transient_failure(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
-    """Download should succeed if a transient failure resolves on retry."""
-    monkeypatch.chdir(tmp_path)
-
-    call_count = 0
-
-    class _FlakeyFilesystem:
-        def get(self, remote_path: str, local_path: str, recursive: bool = False) -> None:
-            nonlocal call_count
-            call_count += 1
-            if call_count <= 2:
-                raise RuntimeError("transient network failure")
-            # Third call succeeds — write a file so the directory isn't empty.
-            Path(local_path).mkdir(parents=True, exist_ok=True)
-            (Path(local_path) / "data.json").write_text("{}")
-
-        def ls(self, path: str, detail: bool = False) -> Sequence[str]:
-            del path, detail
-            return ()
-
-    monkeypatch.setattr(
-        "langchain_ai_skills_framework.loaders.github_directory_downloader.fsspec",
-        SimpleNamespace(filesystem=lambda *_a, **_kw: _FlakeyFilesystem()),
-    )
-
-    downloader = GithubDirectoryDownloader()
-    downloader._RETRY_BASE_DELAY = 0.0
-    result = downloader.download(
-        cache_path=tmp_path / "cache",
-        source_uri="github://my-org/private-repo/configs?ref=main",
-        github_token=None,
-    )
-
-    assert result.is_dir()
-    assert call_count == 3
-
-
-def test_download_skips_when_disk_cache_is_fresh(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
-    """When another worker already refreshed the cache, download is skipped."""
-    monkeypatch.chdir(tmp_path)
-    cache_dir = tmp_path / "cache"
-
-    # Pre-populate cache and timestamp file.
-    downloader = GithubDirectoryDownloader()
-    git_loc = downloader.parse_github_uri("github://my-org/private-repo/configs?ref=main")
-    from hashlib import sha256
-
-    key = f"{git_loc.owner}/{git_loc.repository}:main:configs:inc=:exc="
-    cache_dir_name = f"{git_loc.owner}-{git_loc.repository}-{sha256(key.encode('utf-8')).hexdigest()[:12]}"
-    target_dir = cache_dir / cache_dir_name
-    target_dir.mkdir(parents=True)
-    (target_dir / "cached_file.txt").write_text("already here")
-    # Write a fresh timestamp.
-    downloader._mark_cache_fresh(target_dir)
-
-    # fsspec should NOT be called.
-    def _should_not_be_called(protocol: str, **kw: object) -> object:
-        raise AssertionError("fsspec was called but cache should be fresh")
-
-    monkeypatch.setattr(
-        "langchain_ai_skills_framework.loaders.github_directory_downloader.fsspec",
-        SimpleNamespace(filesystem=_should_not_be_called),
-    )
-
-    result = downloader.download(
-        cache_path=cache_dir,
-        source_uri="github://my-org/private-repo/configs?ref=main",
-        github_token=None,
-        cache_ttl_seconds=300,
-    )
-
-    assert result.is_dir()
-    assert (result / "cached_file.txt").read_text() == "already here"
-
-
 def test_parse_github_uri_returns_git_location() -> None:
     result = GithubDirectoryDownloader.parse_github_uri("github://my-org/my-repo/path/to/dir?ref=develop")
     assert result == GitLocation(
@@ -326,3 +426,11 @@ def test_parse_github_uri_returns_git_location() -> None:
         path="path/to/dir",
         branch="develop",
     )
+
+
+def _cache_dir_for(*, cache_dir: Path, source_uri: str) -> Path:
+    """The directory ``download`` caches *source_uri* in (the same naming it uses)."""
+    location = GithubDirectoryDownloader.parse_github_uri(source_uri)
+    key = f"{location.owner}/{location.repository}:{location.branch or 'HEAD'}:{location.path.strip('/')}:inc=:exc="
+    name = f"{location.owner}-{location.repository}-{sha256(key.encode('utf-8')).hexdigest()[:12]}"
+    return cache_dir.resolve() / name

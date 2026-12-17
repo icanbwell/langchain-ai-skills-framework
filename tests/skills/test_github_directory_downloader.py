@@ -292,7 +292,7 @@ def test_rate_limit_refusal_keeps_the_response_with_its_headers_on_the_exception
     while current is not None:
         chain.append(current)
         current = current.__cause__
-    response = next(exc.response for exc in chain if isinstance(exc, httpx.HTTPStatusError))  # type: ignore[attr-defined]
+    response = next(exc.response for exc in chain if isinstance(exc, httpx.HTTPStatusError))
     assert response.status_code == 403
     assert response.headers["X-RateLimit-Remaining"] == "0"
     assert response.json()["message"] == "API rate limit exceeded"

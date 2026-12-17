@@ -10,7 +10,7 @@ from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path, PurePosixPath
-from typing import IO
+from typing import IO, Literal, Protocol
 from urllib.parse import parse_qs, urlsplit
 
 from langchain_ai_skills_framework.loaders.github_tarball_client import GithubTarballClient, PermanentDownloadError
@@ -30,6 +30,22 @@ class GitLocation:
 # Top-level repository entries the per-file download never fetched at the repository root.
 _ROOT_SKIPPED_NAMES = frozenset({".git", ".github"})
 _MANIFEST_PARTS = (".claude-plugin", "marketplace.json")
+_TAR_GZ_MODE: Literal["r:gz"] = "r:gz"
+_COPY_CHUNK_SIZE_BYTES = 1024 * 256
+
+
+class TarballSource(Protocol):
+    """Capability the downloader needs: a repository snapshot at one ref written to a local gzip tarball."""
+
+    def download(
+        self,
+        *,
+        owner: str,
+        repository: str,
+        ref: str | None,
+        github_token: str | None,
+        destination: Path,
+    ) -> int: ...
 
 
 class GithubDirectoryDownloader:
@@ -43,7 +59,7 @@ class GithubDirectoryDownloader:
     _MAX_EXTRACTED_BYTES = 512 * 1024 * 1024
     _MAX_SYMLINK_DEPTH = 5
 
-    def __init__(self, *, tarball_client: GithubTarballClient | None = None) -> None:
+    def __init__(self, *, tarball_client: TarballSource | None = None) -> None:
         self._tarball_client = tarball_client if tarball_client is not None else GithubTarballClient()
 
     def download(
@@ -287,15 +303,14 @@ class GithubDirectoryDownloader:
         source_path_found = not source_parts
         plugin_root_parts: tuple[str, ...] = ()
         if has_filters and not source_parts:
-            with tarfile.open(archive_path, mode="r:gz") as manifest_archive:
+            with tarfile.open(archive_path, mode=_TAR_GZ_MODE) as manifest_archive:
                 plugin_root_parts = self._read_plugin_root_from_archive(archive=manifest_archive)
-        with tarfile.open(archive_path, mode="r:gz") as archive:
+        with tarfile.open(archive_path, mode=_TAR_GZ_MODE) as archive:
             for member in archive:
                 repository_parts = self._repository_relative_parts(name=member.name)
                 if repository_parts is None or not (member.isfile() or member.issym()):
                     continue
-                if source_parts and repository_parts[: len(source_parts)] == source_parts:
-                    source_path_found = True
+                under_source = bool(source_parts) and repository_parts[: len(source_parts)] == source_parts
                 destination_parts = self._destination_parts(
                     repository_parts=repository_parts,
                     source_parts=source_parts,
@@ -304,6 +319,8 @@ class GithubDirectoryDownloader:
                     exclude_directories=exclude_directories,
                 )
                 if destination_parts is None:
+                    # Filtered out, but it proves *source_path* exists.
+                    source_path_found = source_path_found or under_source
                     continue
                 destination = staging_root.joinpath(*destination_parts).resolve()
                 if staging_root not in destination.parents:
@@ -311,7 +328,9 @@ class GithubDirectoryDownloader:
                     continue
                 source_file = self._open_member(archive=archive, member=member)
                 if source_file is None:
+                    logger.warning("Skipping an archive symlink that does not resolve to a file in the repository")
                     continue
+                source_path_found = source_path_found or under_source
                 destination.parent.mkdir(parents=True, exist_ok=True)
                 with source_file, destination.open("wb") as out:
                     total_bytes += self._copy_bounded(
@@ -355,7 +374,7 @@ class GithubDirectoryDownloader:
     def _copy_bounded(*, source: IO[bytes], target: IO[bytes], remaining: int) -> int:
         """Copy *source* to *target*, failing once more than *remaining* bytes would be written."""
         copied = 0
-        while chunk := source.read(1024 * 256):
+        while chunk := source.read(_COPY_CHUNK_SIZE_BYTES):
             copied += len(chunk)
             if copied > remaining:
                 raise PermanentDownloadError("Extracted repository content is larger than the allowed size")
@@ -373,12 +392,18 @@ class GithubDirectoryDownloader:
                 manifest_file = archive.extractfile(member)
                 manifest = json.loads(manifest_file.read()) if manifest_file is not None else None
                 if not isinstance(manifest, dict):
+                    logger.warning("marketplace.json is not a JSON object; include/exclude filters are not applied")
                     return ()
                 metadata = manifest.get("metadata") or {}
                 raw_root = metadata.get("pluginRoot", "")
                 if raw_root and isinstance(raw_root, str):
                     root = raw_root.removeprefix("./").strip("/")
                     plugin_root_parts = tuple(part for part in root.split("/") if part)
+                    if any(part in {".", ".."} for part in plugin_root_parts):
+                        logger.warning(
+                            "marketplace.json pluginRoot has a dot segment; include/exclude filters are not applied"
+                        )
+                        return ()
                     if plugin_root_parts:
                         logger.info(
                             "Discovered pluginRoot='%s' from marketplace.json — applying filters to that directory",

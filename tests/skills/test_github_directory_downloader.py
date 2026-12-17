@@ -368,7 +368,7 @@ def test_download_refuses_an_archive_larger_than_the_cap(tmp_path: Path) -> None
         )
 
     assert len(fake.requests) == 1  # a retry cannot make the archive smaller
-    assert not list((tmp_path / "cache").glob("*.staging"))
+    assert list((tmp_path / "cache").iterdir()) == []  # no staging or archive scratch left behind
 
 
 def test_download_refuses_content_larger_than_the_extraction_cap(tmp_path: Path) -> None:
@@ -381,7 +381,7 @@ def test_download_refuses_content_larger_than_the_extraction_cap(tmp_path: Path)
             cache_path=tmp_path / "cache", source_uri="github://my-org/private-repo?ref=main", github_token=None
         )
 
-    assert not list((tmp_path / "cache").glob("*.staging"))
+    assert list((tmp_path / "cache").iterdir()) == []  # no staging or archive scratch left behind
 
 
 @pytest.mark.parametrize("ref", ["../other", "a/../b", "a//b", "."])
@@ -501,3 +501,74 @@ def test_download_replaces_an_existing_cache_directory(tmp_path: Path) -> None:
     assert "stale.txt" not in _files_under(result)
     assert (result / "configs" / "one.json").read_text() == "1"
     assert [path.name for path in cache_dir.iterdir() if path.is_dir()] == [target_dir.name]
+
+
+def test_authorization_header_is_not_sent_to_the_redirect_target(tmp_path: Path) -> None:
+    seen: list[tuple[str, bool]] = []
+    body = _tarball(files={"configs/one.json": "1"})
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append((request.url.host, "authorization" in request.headers))
+        if request.url.host == "api.github.com":
+            return httpx.Response(302, headers={"Location": "https://codeload.github.com/x/y/legacy.tar.gz/main"})
+        return httpx.Response(200, content=body, request=request)
+
+    downloader = GithubDirectoryDownloader(tarball_client=GithubTarballClient(transport=httpx.MockTransport(handler)))
+    downloader.download(
+        cache_path=tmp_path / "cache", source_uri="github://my-org/private-repo/configs?ref=main", github_token="t"
+    )
+
+    assert seen == [("api.github.com", True), ("codeload.github.com", False)]
+
+
+@pytest.mark.parametrize(
+    ("files", "symlinks", "source_uri"),
+    [
+        ({"configs/other.json": "1"}, {"configs/link.json": "missing.json"}, "configs/link.json"),
+        ({"a.json": "1"}, {"configs/escape.json": "../../../etc/passwd"}, "configs/escape.json"),
+        ({"a.json": "1"}, {f"l{i}.json": f"l{i + 1}.json" for i in range(8)}, "l0.json"),
+    ],
+)
+def test_source_path_that_cannot_be_read_raises_instead_of_returning_an_empty_directory(
+    tmp_path: Path, files: dict[str, str], symlinks: dict[str, str], source_uri: str
+) -> None:
+    fake = _FakeGithub(body=_tarball(files=files, symlinks=symlinks))
+
+    with pytest.raises(ValueError, match="was not found in the repository"):
+        fake.downloader().download(
+            cache_path=tmp_path / "cache",
+            source_uri=f"github://my-org/private-repo/{source_uri}?ref=main",
+            github_token=None,
+        )
+
+
+@pytest.mark.parametrize(
+    "manifest",
+    [
+        json.dumps({"metadata": {"pluginRoot": "../plugins"}}),
+        json.dumps({"metadata": {"pluginRoot": "./a/./b"}}),
+        json.dumps(["not", "an", "object"]),
+        "{not json",
+    ],
+)
+def test_unusable_plugin_root_falls_back_to_the_unfiltered_repository_with_a_warning(
+    tmp_path: Path, manifest: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    files = {**_REPOSITORY_FILES, ".claude-plugin/marketplace.json": manifest}
+    fake = _FakeGithub(body=_tarball(files=files))
+
+    with caplog.at_level("WARNING"):
+        result = fake.downloader().download(
+            cache_path=tmp_path / "cache",
+            source_uri="github://my-org/private-repo?ref=main",
+            github_token=None,
+            include_directories={"alpha"},
+        )
+
+    assert "plugins/beta/skills/b/SKILL.md" in _files_under(result)
+    assert "filters" in caplog.text
+
+
+def test_tarball_client_rejects_a_non_positive_archive_cap() -> None:
+    with pytest.raises(ValueError, match="max_archive_bytes"):
+        GithubTarballClient(max_archive_bytes=0)

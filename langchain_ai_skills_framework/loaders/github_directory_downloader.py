@@ -58,6 +58,7 @@ class GithubDirectoryDownloader:
     # Bound on the bytes written from one archive, so a hostile or runaway archive cannot fill the disk.
     _MAX_EXTRACTED_BYTES = 512 * 1024 * 1024
     _MAX_SYMLINK_DEPTH = 5
+    _SWAP_ATTEMPTS = 3
 
     def __init__(self, *, tarball_client: TarballSource | None = None) -> None:
         self._tarball_client = tarball_client if tarball_client is not None else GithubTarballClient()
@@ -268,18 +269,23 @@ class GithubDirectoryDownloader:
         # concurrent swap that won the race never receives this staging directory nested inside it.
         old_dir = Path(tempfile.mkdtemp(dir=target_dir.parent, prefix=target_dir.name + ".old."))
         try:
-            try:
-                os.rename(target_dir, old_dir / "previous")
-            except FileNotFoundError:
-                pass  # no previous cache, or a concurrent swap already moved it
-            try:
-                os.rename(staging_dir, target_dir)
-            except OSError:
-                if not target_dir.is_dir():
-                    raise
-                logger.debug("Another download swapped %s first; keeping its result", target_dir.name)
-                shutil.rmtree(staging_dir, ignore_errors=True)
+            for attempt in range(self._SWAP_ATTEMPTS):
+                try:
+                    os.rename(target_dir, old_dir / f"previous-{attempt}")
+                except FileNotFoundError:
+                    pass  # no previous cache, or a concurrent swap already moved it
+                try:
+                    os.rename(staging_dir, target_dir)
+                    return
+                except OSError:
+                    if target_dir.is_dir() and attempt == self._SWAP_ATTEMPTS - 1:
+                        logger.debug("Another download swapped %s first; keeping its result", target_dir.name)
+                        return
+                    if attempt == self._SWAP_ATTEMPTS - 1:
+                        raise
         finally:
+            # Whatever happened, this call leaves neither its staging nor its old directory behind.
+            shutil.rmtree(staging_dir, ignore_errors=True)
             shutil.rmtree(old_dir, ignore_errors=True)
 
     def _extract_selected_files(

@@ -628,7 +628,7 @@ class MarketplaceDirectoryLoader(SnapshotCacheMixin, SkillLoaderProtocol):
         """Resolve the marketplace to a local path.
 
         Supports both local filesystem paths and github:// URIs.
-        Local paths are used directly; github:// URIs are downloaded via fsspec.
+        Local paths are used directly; github:// URIs are downloaded as one GitHub tarball request.
         """
         if not self._is_github_marketplace:
             # Local filesystem path

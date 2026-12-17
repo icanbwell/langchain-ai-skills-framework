@@ -30,6 +30,9 @@ class GitLocation:
 # Top-level repository entries the per-file download never fetched at the repository root.
 _ROOT_SKIPPED_NAMES = frozenset({".git", ".github"})
 _MANIFEST_PARTS = (".claude-plugin", "marketplace.json")
+_MAX_MANIFEST_BYTES = 1024 * 1024
+_LFS_POINTER_PREFIX = b"version https://git-lfs.github.com/spec/"
+_LFS_POINTER_MAX_BYTES = 1024
 _TAR_GZ_MODE: Literal["r:gz"] = "r:gz"
 _COPY_CHUNK_SIZE_BYTES = 1024 * 256
 
@@ -381,6 +384,12 @@ class GithubDirectoryDownloader:
         """Copy *source* to *target*, failing once more than *remaining* bytes would be written."""
         copied = 0
         while chunk := source.read(_COPY_CHUNK_SIZE_BYTES):
+            if copied == 0 and len(chunk) < _LFS_POINTER_MAX_BYTES and chunk.startswith(_LFS_POINTER_PREFIX):
+                # git archive keeps LFS pointers unless the repo enables "Include Git LFS objects in archives".
+                raise PermanentDownloadError(
+                    "The repository archive contains a Git LFS pointer instead of file content; "
+                    "enable 'Include Git LFS objects in archives' for the repository"
+                )
             copied += len(chunk)
             if copied > remaining:
                 raise PermanentDownloadError("Extracted repository content is larger than the allowed size")
@@ -396,7 +405,11 @@ class GithubDirectoryDownloader:
                 continue
             try:
                 manifest_file = archive.extractfile(member)
-                manifest = json.loads(manifest_file.read()) if manifest_file is not None else None
+                manifest_bytes = manifest_file.read(_MAX_MANIFEST_BYTES + 1) if manifest_file is not None else b""
+                if len(manifest_bytes) > _MAX_MANIFEST_BYTES:
+                    logger.warning("marketplace.json is larger than %d bytes; ignoring it", _MAX_MANIFEST_BYTES)
+                    break
+                manifest = json.loads(manifest_bytes) if manifest_bytes else None
                 if not isinstance(manifest, dict):
                     logger.warning("marketplace.json is not a JSON object; include/exclude filters are not applied")
                     return ()

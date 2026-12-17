@@ -384,6 +384,38 @@ def test_download_refuses_content_larger_than_the_extraction_cap(tmp_path: Path)
     assert list((tmp_path / "cache").iterdir()) == []  # no staging or archive scratch left behind
 
 
+def test_download_refuses_a_git_lfs_pointer_instead_of_caching_it(tmp_path: Path) -> None:
+    pointer = "version https://git-lfs.github.com/spec/v1\noid sha256:" + "a" * 64 + "\nsize 12345\n"
+    fake = _FakeGithub(body=_tarball(files={"plugins/alpha/asset.bin": pointer}))
+
+    with pytest.raises(ValueError, match="Git LFS pointer"):
+        fake.downloader().download(
+            cache_path=tmp_path / "cache", source_uri="github://my-org/private-repo?ref=main", github_token=None
+        )
+
+    assert len(fake.requests) == 1  # a permanent error is not retried
+    assert list((tmp_path / "cache").iterdir()) == []
+
+
+def test_download_ignores_a_manifest_larger_than_the_manifest_cap(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    oversized = '{"metadata": {"pluginRoot": "./plugins"}, "pad": "' + "x" * (1024 * 1024) + '"}'
+    files = {**_REPOSITORY_FILES, ".claude-plugin/marketplace.json": oversized}
+    fake = _FakeGithub(body=_tarball(files=files))
+
+    with caplog.at_level("WARNING"):
+        result = fake.downloader().download(
+            cache_path=tmp_path / "cache",
+            source_uri="github://my-org/private-repo?ref=main",
+            github_token=None,
+            exclude_directories={"alpha"},
+        )
+
+    assert "plugins/alpha/skills/a/SKILL.md" in _files_under(result)  # filters not applied, full repo fetched
+    assert "larger than" in caplog.text
+
+
 @pytest.mark.parametrize("ref", ["../other", "a/../b", "a//b", "."])
 def test_tarball_client_rejects_refs_with_dot_or_empty_segments(tmp_path: Path, ref: str) -> None:
     client = GithubTarballClient(transport=httpx.MockTransport(_FakeGithub(body=b"")))

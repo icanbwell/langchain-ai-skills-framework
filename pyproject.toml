@@ -58,6 +58,8 @@ dev = [
     "pytest>=8.1.1",
     "pytest-asyncio>=0.23.6",
     "py-key-value-aio[memory,mongodb]>=0.4.4",
+    # Floor for the pymongo advisories (BAI-2662). Direct here so [tool.uv.sources] can route it.
+    "pymongo>=4.20.3",
     "black>=24.2.0",
     "bandit>=1.8.3",
     "ruff>=0.11.5",
@@ -108,3 +110,12 @@ skips = ["B101", "B105", "B106"]
 [[tool.uv.index]]
 name = "alpine-wheels"
 url = "https://imranq2.github.io/alpine-wheels/docs/"
+
+# alpine-wheels stops at pymongo 4.15.5, and uv takes a package from the first index that has it.
+[[tool.uv.index]]
+name = "pypi"
+url = "https://pypi.org/simple"
+explicit = true
+
+[tool.uv.sources]
+pymongo = { index = "pypi" }
